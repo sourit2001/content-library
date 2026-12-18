@@ -2555,15 +2555,15 @@ function pickChapters(info, platform, allowDescription = true) {
   }
 }
 function descriptionChapters(description, duration = 0) {
-  const stamp = /(?<![\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/;
+  const stamp = /(^|[^\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/;
   const chapters = [];
   for (const rawLine of (description || "").split(/\r?\n/)) {
     const line = rawLine.trim();
     const match = line.match(stamp);
     if (!match || match.index === void 0) continue;
-    const start = timeToSeconds(match[1]);
+    const start = timeToSeconds(match[2]);
     if (duration && start > duration) continue;
-    const title = (line.slice(0, match.index) + " " + line.slice(match.index + match[1].length)).replace(/^[\s\-–—:：|·•、.)）\]】[【(（]+/, "").replace(/[\s\-–—:：|·•、([【（]+$/, "").trim();
+    const title = (line.slice(0, match.index + match[1].length) + " " + line.slice(match.index + match[0].length)).replace(/^[\s\-–—:：|·•、.)）\]】[【(（]+/, "").replace(/[\s\-–—:：|·•、([【（]+$/, "").trim();
     if (!title) continue;
     chapters.push({ start, title });
   }
@@ -7919,7 +7919,7 @@ var ContentLibraryView = class _ContentLibraryView extends import_obsidian11.Ite
   }
   /** Turns "05:30" / "1:02:03" in show notes into buttons that jump the player there. */
   linkShowNoteTimestamps(article, onSeek) {
-    const pattern = /(?<![\d:])(?:\d{1,2}:)?\d{1,2}:\d{2}(?![\d:])/g;
+    const pattern = /(^|[^\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/g;
     const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT, {
       acceptNode: (node) => node.parentElement?.closest("a, code, pre, button") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
     });
@@ -7933,16 +7933,17 @@ var ContentLibraryView = class _ContentLibraryView extends import_obsidian11.Ite
       const fragment = document.createDocumentFragment();
       let last = 0;
       for (const match of node.data.matchAll(pattern)) {
-        const index = match.index ?? 0;
+        const time = match[2];
+        const index = (match.index ?? 0) + match[1].length;
         fragment.append(node.data.slice(last, index));
-        const stamp = createEl("button", { cls: "cld-timestamp", text: match[0], attr: { type: "button", title: t("\u8DF3\u5230 {time} \u64AD\u653E", { time: match[0] }) } });
-        const seconds = timestampSeconds(match[0]);
+        const stamp = createEl("button", { cls: "cld-timestamp", text: time, attr: { type: "button", title: t("\u8DF3\u5230 {time} \u64AD\u653E", { time }) } });
+        const seconds = timestampSeconds(time);
         stamp.addEventListener("click", () => {
           if (onSeek) onSeek(seconds);
           else void this.seekReadingAudio(seconds);
         });
         fragment.append(stamp);
-        last = index + match[0].length;
+        last = index + time.length;
       }
       fragment.append(node.data.slice(last));
       node.replaceWith(fragment);
@@ -9165,12 +9166,12 @@ function createShortVideoWebview(options) {
   return webview;
 }
 function cleanChromeUserAgent() {
-  const ua = navigator.userAgent || "";
-  const major = ua.match(/Chrome\/(\d+)/i)?.[1] || "134";
-  if (/Windows/i.test(ua)) {
+  const versions = window.process?.versions;
+  const major = versions?.chrome?.match(/^\d+/)?.[0] || "134";
+  if (import_obsidian11.Platform.isWin) {
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
   }
-  if (/Linux/i.test(ua) && !/Android/i.test(ua)) {
+  if (import_obsidian11.Platform.isLinux) {
     return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
   }
   return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;

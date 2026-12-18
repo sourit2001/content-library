@@ -524,15 +524,16 @@ function pickChapters(info: VideoInfo, platform: VideoChapter[], allowDescriptio
  * "【05:30】观点"). Needs at least two stamps in increasing order, like YouTube's own rule.
  */
 export function descriptionChapters(description: string, duration = 0): VideoChapter[] {
-  const stamp = /(?<![\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/;
+  // No lookbehind: iOS before 16.4 can't parse it, which would stop the whole plugin from loading.
+  const stamp = /(^|[^\d:])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![\d:])/;
   const chapters: VideoChapter[] = [];
   for (const rawLine of (description || "").split(/\r?\n/)) {
     const line = rawLine.trim();
     const match = line.match(stamp);
     if (!match || match.index === undefined) continue;
-    const start = timeToSeconds(match[1]);
+    const start = timeToSeconds(match[2]);
     if (duration && start > duration) continue;
-    const title = (line.slice(0, match.index) + " " + line.slice(match.index + match[1].length))
+    const title = (line.slice(0, match.index + match[1].length) + " " + line.slice(match.index + match[0].length))
       .replace(/^[\s\-–—:：|·•、.)）\]】[【(（]+/, "")
       .replace(/[\s\-–—:：|·•、([【（]+$/, "")
       .trim();
