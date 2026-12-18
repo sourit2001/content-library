@@ -3,12 +3,14 @@ import {
   ButtonComponent,
   PluginSettingTab,
   Setting,
+  SliderComponent,
   TFolder,
 } from "obsidian";
 import type ContentLibraryDashboardPlugin from "./main";
 import { setLanguage, t, type LanguagePreference } from "./i18n";
 import { renderSupportPanel } from "./support";
 import { packDescription, packName } from "./packs";
+import { PRO_CHECKOUT_URL, PRO_PORTAL_URL, ProError, checkProLicense, deactivateProDevice, proEnabled } from "./pro";
 import {
   SOURCE_KIND_LABELS,
   SOURCE_GROUP_LABELS,
@@ -19,6 +21,66 @@ import {
 export class ContentLibrarySettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: ContentLibraryDashboardPlugin) {
     super(app, plugin);
+  }
+
+  /** Content Library Pro: license key, its status, and links to subscribe or manage the subscription. */
+  private renderProSection(containerEl: HTMLElement): void {
+    new Setting(containerEl).setName("Pro").setHeading();
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: t("Pro 和免费版功能相同，区别是 AI 由我们提供，不用自己申请和配置 API Key。在 AI 对话里选择“Pro”即可使用。使用 Pro 时，对话内容会经由我们的服务器发给 DeepSeek 处理，服务器不保存内容。"),
+    });
+    const keySetting = new Setting(containerEl).setName("License Key");
+    const describe = (text: string) => keySetting.setDesc(text);
+    const explain = (error: unknown): string => {
+      const code = error instanceof ProError ? error.code : "";
+      if (code === "invalid_key" || code === "missing_key") return t("License Key 无效，请检查是否复制完整。");
+      if (code === "inactive") return t("这个 Pro 订阅已经到期或取消。");
+      if (code === "device_limit") return t("这个 License 已经在最多数量的设备上激活。请先在其他设备的设置里移除它。");
+      return t("暂时无法连接 Pro 服务，请稍后再试。");
+    };
+    const verify = async () => {
+      const key = this.plugin.settings.proLicenseKey;
+      if (!key) {
+        describe(t("订阅后会得到一个 License Key，粘贴到这里。"));
+        return;
+      }
+      describe(t("正在验证…"));
+      try {
+        const info = await checkProLicense(key);
+        describe(t("已激活 · 设备 {devices}/{max} · 本月已用 {used}/{limit} 次", {
+          devices: info.devices, max: info.maxDevices, used: info.requests, limit: info.requestLimit,
+        }));
+      } catch (error) {
+        describe(explain(error));
+      }
+    };
+    keySetting
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder("CLP-XXXXX-XXXXX-XXXXX-XXXXX")
+          .setValue(this.plugin.settings.proLicenseKey)
+          .onChange(async (value) => {
+            this.plugin.settings.proLicenseKey = value.trim();
+            await this.plugin.saveSettings(false);
+          });
+      })
+      .addButton((button) => button.setButtonText(t("验证")).onClick(() => void verify()))
+      .addButton((button) => button.setButtonText(t("从这台设备移除")).onClick(async () => {
+        const key = this.plugin.settings.proLicenseKey;
+        if (!key) return;
+        await deactivateProDevice(key);
+        this.plugin.settings.proLicenseKey = "";
+        if (this.plugin.settings.aiProvider === "pro") this.plugin.settings.aiProvider = "claude";
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+    void verify();
+    if (PRO_CHECKOUT_URL || PRO_PORTAL_URL) {
+      const links = new Setting(containerEl).setName(t("订阅"));
+      if (PRO_CHECKOUT_URL) links.addButton((button) => button.setCta().setButtonText(t("订阅 Pro")).onClick(() => window.open(PRO_CHECKOUT_URL, "_blank")));
+      if (PRO_PORTAL_URL) links.addButton((button) => button.setButtonText(t("管理订阅")).onClick(() => window.open(PRO_PORTAL_URL, "_blank")));
+    }
   }
 
   override display(): void {
@@ -115,6 +177,34 @@ export class ContentLibrarySettingsTab extends PluginSettingTab {
         });
       });
 
+    let glassSave = 0;
+    const setGlass = (value: number) => {
+      this.plugin.settings.glassTransparency = value;
+      this.plugin.updateGlass();
+      window.clearTimeout(glassSave);
+      glassSave = window.setTimeout(() => void this.plugin.saveSettings(false), 300);
+    };
+    let glassSlider: SliderComponent | null = null;
+    new Setting(containerEl)
+      .setName(t("玻璃透明度"))
+      .setDesc(t("数值越大，卡片和侧栏越透明，背景图越清晰。0 是主题原本的效果；调得太高时，文字可能不易看清。"))
+      .addSlider((slider) => {
+        glassSlider = slider;
+        slider
+          .setLimits(0, 100, 5)
+          .setInstant(true)
+          .setDynamicTooltip()
+          .setValue(this.plugin.settings.glassTransparency)
+          .onChange(setGlass);
+      })
+      .addExtraButton((button) => button
+        .setIcon("rotate-ccw")
+        .setTooltip(t("恢复默认"))
+        .onClick(() => {
+          glassSlider?.setValue(0);
+          setGlass(0);
+        }));
+
     new Setting(containerEl)
       .setName(t("批注高亮颜色"))
       .setDesc(t("文章内已保存摘录的高亮颜色。"))
@@ -160,6 +250,8 @@ export class ContentLibrarySettingsTab extends PluginSettingTab {
           this.plugin.settings.annotationFolder = value.trim() || "Dashboard Notes";
           await this.plugin.saveSettings(false);
         }));
+
+    if (proEnabled()) this.renderProSection(containerEl);
 
     new Setting(containerEl).setName(t("AI 对话")).setHeading();
     containerEl.createEl("p", {

@@ -10,6 +10,7 @@ import {
 import { VaultContentIndexer } from "./indexer";
 import { NOTE_SUFFIXES, dateLocale, noteSuffix, setLanguage, sourceLabel, t, timeLabel } from "./i18n";
 import { AmbientPlayer } from "./ambient";
+import { isMusicShortLink, netEaseSongId, normalizeMusicLink } from "./netease";
 import { parseYouTubeUrl } from "./youtube";
 import { fetchShowEpisodes, resolvePodcastLink, resolvePodcastShow, PODCAST_PLATFORM_LABELS, type PodcastEpisode } from "./podcast";
 import { VIDEO_PLATFORM_LABELS, fetchVideoAspect, formatClock, resolveVideoLink, videoFromFrontmatter, type VideoInfo } from "./video";
@@ -192,6 +193,9 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
       themeMode: (["system", "light", "dark"] as ThemeMode[]).includes(loaded?.themeMode as ThemeMode)
         ? loaded?.themeMode as ThemeMode
         : DEFAULT_SETTINGS.themeMode,
+      glassTransparency: typeof loaded?.glassTransparency === "number" && loaded.glassTransparency >= 0 && loaded.glassTransparency <= 100
+        ? loaded.glassTransparency
+        : DEFAULT_SETTINGS.glassTransparency,
       annotationHighlight: (["yellow", "orange", "blue", "pink"] as AnnotationHighlight[]).includes(loaded?.annotationHighlight as AnnotationHighlight)
         ? loaded?.annotationHighlight as AnnotationHighlight
         : DEFAULT_SETTINGS.annotationHighlight,
@@ -221,7 +225,7 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
       playbackMode: (["sequential", "list-loop", "single-loop", "shuffle"] as const).includes(
         loaded?.playbackMode as DashboardSettings["playbackMode"],
       ) ? loaded?.playbackMode as DashboardSettings["playbackMode"] : "sequential",
-      aiProvider: (["claude", "codex", "grok", "deepseek"] as const).includes(loaded?.aiProvider as DashboardSettings["aiProvider"])
+      aiProvider: (["claude", "codex", "grok", "deepseek", "pro"] as const).includes(loaded?.aiProvider as DashboardSettings["aiProvider"])
         ? loaded?.aiProvider as DashboardSettings["aiProvider"]
         : DEFAULT_SETTINGS.aiProvider,
       aiChatFolder: typeof loaded?.aiChatFolder === "string" && loaded.aiChatFolder.trim() ? loaded.aiChatFolder : DEFAULT_SETTINGS.aiChatFolder,
@@ -231,6 +235,7 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
       aiProxy: typeof loaded?.aiProxy === "string" ? loaded.aiProxy : "",
       deepseekApiKey: typeof loaded?.deepseekApiKey === "string" ? loaded.deepseekApiKey : "",
       deepseekModel: typeof loaded?.deepseekModel === "string" && loaded.deepseekModel ? loaded.deepseekModel : DEFAULT_SETTINGS.deepseekModel,
+      proLicenseKey: typeof loaded?.proLicenseKey === "string" ? loaded.proLicenseKey : "",
     };
     // Anyone already on the glass theme keeps it after it became a premium (limited-free) theme.
     if (this.settings.theme === "glass" && !this.settings.claimedThemes.includes("glass")) this.settings.claimedThemes.push("glass");
@@ -382,7 +387,70 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
     };
   }
 
+  /** A music app's share text or link, reduced to a link the music collection understands (short links resolved). */
+  async resolveMusicShareLink(text: string): Promise<string> {
+    const url = normalizeMusicLink(text);
+    if (!isMusicShortLink(url)) return url;
+    try {
+      const response = await requestUrl({
+        url,
+        method: "GET",
+        headers: { Accept: "text/html", "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148" },
+        throw: false,
+      });
+      const found = response.text.match(/https?:\/\/(?:y\.|m\.)?music\.163\.com\/(?:#\/)?(?:m\/)?(?:song|playlist|album|program|djradio|dj)\?(?:[^"'\s<>]*?&(?:amp;)?)?id=\d+/i)?.[0];
+      return found ? normalizeMusicLink(found.replace(/&amp;/g, "&")) : url;
+    } catch {
+      return url;
+    }
+  }
+
+  /** A single NetEase song, shown as a one-track collection. */
+  private getNetEaseSong(songId: string): Promise<NetEasePlaylist | null> {
+    const cacheKey = `song:${songId}`;
+    const cached = this.playlistCache.get(cacheKey);
+    if (cached) return cached;
+    const request = requestUrl({
+      url: `https://music.163.com/api/v3/song/detail?c=${encodeURIComponent(JSON.stringify([{ id: Number(songId) }]))}`,
+      headers: { Accept: "application/json", Referer: "https://music.163.com/" },
+    }).then((response) => {
+      const payload = JSON.parse(response.text) as { songs?: NetEaseSongPayload[]; privileges?: NetEasePrivilege[] };
+      const song = payload.songs?.[0];
+      if (!song?.id) return null;
+      const privilege = (payload.privileges || []).find((entry) => entry.id === song.id);
+      const artist = (song.ar || []).map((entry) => entry.name).filter(Boolean).join(" / ") || t("未知歌手");
+      const url = `https://music.163.com/#/song?id=${song.id}`;
+      const cover = song.al?.picUrl || "";
+      return {
+        id: String(song.id),
+        title: song.name || t("未命名歌曲"),
+        cover,
+        creator: artist,
+        trackCount: 1,
+        tracks: [{
+          id: String(song.id),
+          title: song.name || t("未命名歌曲"),
+          artist,
+          album: song.al?.name || "",
+          cover,
+          url,
+          duration: Number(song.dt || 0) || undefined,
+          playable: netEaseSongPlayable(song, privilege),
+        }],
+        collectionType: "song" as const,
+      };
+    }).catch((error) => {
+      console.warn("[Content Library] NetEase song lookup failed", error);
+      return null;
+    });
+    this.playlistCache.set(cacheKey, request);
+    return request;
+  }
+
   async getNetEasePlaylist(url: string): Promise<NetEasePlaylist | null> {
+    // A song link also carries "?id=", which would otherwise be read as a playlist id.
+    const songId = netEaseSongId(url);
+    if (songId) return this.getNetEaseSong(songId);
     const programRadioId = url.match(/(?:djradio|dj)[^#?]*[?#]?(?:[^#]*&)?id=(\d+)/i)?.[1]
       || url.match(/#\/(?:djradio|dj)\?id=(\d+)/i)?.[1]
       || "";
@@ -983,6 +1051,21 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
     if (refresh) this.refreshViews();
   }
 
+  /** Writes the glass transparency onto a dashboard root: less tint and less blur, never zero blur. */
+  applyGlass(shell: HTMLElement): void {
+    const clear = this.settings.glassTransparency / 100;
+    shell.style.setProperty("--cld-glass-keep", `${Math.round((1 - clear) * 100)}%`);
+    shell.style.setProperty("--cld-glass-blur", (1 - clear * 0.9).toFixed(3));
+  }
+
+  /** Updates open dashboards in place, so dragging the slider doesn't re-render them. */
+  updateGlass(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(CONTENT_LIBRARY_VIEW_TYPE)) {
+      const shell = leaf.view.containerEl.querySelector<HTMLElement>(".cld-root");
+      if (shell) this.applyGlass(shell);
+    }
+  }
+
   refreshViews(): void {
     for (const leaf of this.app.workspace.getLeavesOfType(CONTENT_LIBRARY_VIEW_TYPE)) {
       const view = leaf.view;
@@ -1046,6 +1129,190 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
     }
     const content = `---\ntitle: ${JSON.stringify(title.trim() || t("网易云歌单"))}\nplaylist_url: ${url.trim()}\n---\n`;
     return this.app.vault.create(path, content);
+  }
+
+  /** Imports a local audio file into `<source.folder>/media/` and creates its music note. */
+  async importLocalMusic(source: ContentSource, file: File): Promise<TFile> {
+    const extension = (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
+    if (!/^(mp3|m4a|wav|flac|aac|ogg|opus)$/.test(extension)) {
+      throw new Error(t("暂不支持这个音频格式：{name}", { name: file.name }));
+    }
+    const folder = normalizePath(source.folder || this.defaultMusicFolder(source.id));
+    await this.ensureFolder(folder);
+    const title = file.name.replace(/\.[^.]+$/, "").trim() || t("本地音频");
+    const mediaPath = await this.saveUploadedMedia(folder, file, extension, "audio");
+    const safeTitle = title.replace(/[\\/:*?"<>|#^[\]]/g, "-").slice(0, 100) || t("本地音频");
+    let notePath = normalizePath(`${folder}/${safeTitle}.md`);
+    let counter = 2;
+    while (this.app.vault.getAbstractFileByPath(notePath)) {
+      notePath = normalizePath(`${folder}/${safeTitle}-${counter}.md`);
+      counter += 1;
+    }
+    const content = `---\ntitle: ${JSON.stringify(title)}\nlocal_audio: ${JSON.stringify(mediaPath)}\nadded: ${JSON.stringify(this.dateKey())}\n---\n`;
+    return this.app.vault.create(notePath, content);
+  }
+
+  /** Imports a local video file into `<source.folder>/media/`, captures a cover frame, and creates its video note. */
+  async importLocalVideo(source: ContentSource, file: File): Promise<TFile> {
+    const extension = (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
+    if (!/^(mp4|mov|webm|m4v|mkv|ogv)$/.test(extension)) {
+      throw new Error(t("暂不支持这个视频格式：{name}", { name: file.name }));
+    }
+    const folder = normalizePath(source.folder || this.defaultVideoFolder(source.id));
+    await this.ensureFolder(folder);
+    const title = file.name.replace(/\.[^.]+$/, "").trim() || t("本地视频");
+    const mediaPath = await this.saveUploadedMedia(folder, file, extension, "video");
+    const meta = await this.probeLocalVideo(file);
+    let coverPath = "";
+    if (meta.coverBytes && meta.coverBytes.byteLength) {
+      const coverFolder = normalizePath(`${folder}/covers`);
+      await this.ensureFolder(coverFolder);
+      const stem = title.replace(/[^a-z0-9\u4e00-\u9fff_-]+/gi, "-").slice(0, 60) || "video";
+      coverPath = normalizePath(`${coverFolder}/${stem}-${Date.now().toString(36)}.jpg`);
+      await this.app.vault.createBinary(coverPath, meta.coverBytes);
+    }
+    const safeTitle = title.replace(/[\\/:*?"<>|#^[\]]/g, "-").slice(0, 100) || t("本地视频");
+    let notePath = normalizePath(`${folder}/${safeTitle}.md`);
+    let counter = 2;
+    while (this.app.vault.getAbstractFileByPath(notePath)) {
+      notePath = normalizePath(`${folder}/${safeTitle}-${counter}.md`);
+      counter += 1;
+    }
+    const fields: Array<[string, string | number]> = [
+      ["type", "video"],
+      ["title", title],
+      ["platform", "local"],
+      ["video_file", mediaPath],
+      ["video_key", `local:${mediaPath}`],
+      ["cover", coverPath],
+      ["duration", meta.duration ? formatClock(meta.duration) : ""],
+      ["aspect", meta.aspect],
+      ["summary_source", "none"],
+      ["added", this.dateKey()],
+    ];
+    const yaml = fields
+      .filter(([, value]) => value !== "" && value !== 0)
+      .map(([key, value]) => `${key}: ${typeof value === "number" ? value : JSON.stringify(value)}`)
+      .join("\n");
+    const body = [
+      `## ${t("要点")}`,
+      `> ${t("本地视频没有自动章节。在下面“我的笔记”里写 [12:30] 这样的时间戳，点一下就能跳过去。")}`,
+      "",
+      `## ${t("简介原文")}`,
+      `*${t("本地视频")}*`,
+      "",
+      t("（本地视频没有简介）"),
+      "",
+      `## ${t("我的笔记")}`,
+      "",
+    ].join("\n");
+    return this.app.vault.create(notePath, `---\n${yaml}\n---\n\n${body}\n`);
+  }
+
+  /** Saves an uploaded audio/video file under `<folder>/media/`. Uses fs.copyFile for large desktop files to avoid RAM spikes. */
+  private async saveUploadedMedia(folder: string, file: File, extension: string, fallbackStem: string): Promise<string> {
+    const mediaFolder = normalizePath(`${folder}/media`);
+    await this.ensureFolder(mediaFolder);
+    const stem = file.name.replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|#^[\]]/g, "-").trim().slice(0, 80) || fallbackStem;
+    let targetPath = normalizePath(`${mediaFolder}/${stem}.${extension}`);
+    let counter = 2;
+    while (this.app.vault.getAbstractFileByPath(targetPath) || await this.app.vault.adapter.exists(targetPath)) {
+      targetPath = normalizePath(`${mediaFolder}/${stem}-${counter}.${extension}`);
+      counter += 1;
+    }
+    const srcPath = this.localUploadedFilePath(file);
+    const basePath = (this.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.() || "";
+    if (file.size > 50 * 1024 * 1024 && srcPath && basePath) {
+      try {
+        const load = (window as unknown as { require?: (id: string) => unknown }).require;
+        const fs = load?.("fs") as { promises?: { copyFile(src: string, dest: string): Promise<void> } } | undefined;
+        const nodePath = load?.("path") as { join(...parts: string[]): string } | undefined;
+        if (fs?.promises?.copyFile && nodePath?.join) {
+          await fs.promises.copyFile(srcPath, nodePath.join(basePath, targetPath));
+          return targetPath;
+        }
+      } catch (error) {
+        console.warn("[Content Library] Fast copy failed, falling back to createBinary", error);
+      }
+    }
+    await this.app.vault.createBinary(targetPath, await file.arrayBuffer());
+    return targetPath;
+  }
+
+  private localUploadedFilePath(file: File): string {
+    const direct = (file as File & { path?: string }).path;
+    if (typeof direct === "string" && direct) return direct;
+    try {
+      const load = (window as unknown as { require?: (id: string) => unknown }).require;
+      const electron = load?.("electron") as { webUtils?: { getPathForFile?(target: File): string } } | undefined;
+      return electron?.webUtils?.getPathForFile?.(file) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  /** Reads duration, aspect ratio and a JPEG cover frame from a local video File. */
+  private probeLocalVideo(file: File): Promise<{ duration: number; aspect: number; coverBytes: ArrayBuffer | null }> {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      let done = false;
+      const finish = (result: { duration: number; aspect: number; coverBytes: ArrayBuffer | null }) => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        video.removeAttribute("src");
+        video.load();
+        URL.revokeObjectURL(url);
+        resolve(result);
+      };
+      const timer = window.setTimeout(() => finish({ duration: 0, aspect: 0, coverBytes: null }), 6000);
+      video.onerror = () => finish({ duration: 0, aspect: 0, coverBytes: null });
+      video.onloadedmetadata = () => {
+        const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
+        const width = video.videoWidth || 0;
+        const height = video.videoHeight || 0;
+        const aspect = width && height ? Math.round((width / height) * 10000) / 10000 : 0;
+        const capture = () => {
+          if (!width || !height) {
+            finish({ duration, aspect, coverBytes: null });
+            return;
+          }
+          try {
+            const targetW = Math.min(640, width);
+            const targetH = Math.max(1, Math.round((targetW / width) * height));
+            const canvas = document.createElement("canvas");
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              finish({ duration, aspect, coverBytes: null });
+              return;
+            }
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+            canvas.toBlob((blob) => {
+              if (!blob) {
+                finish({ duration, aspect, coverBytes: null });
+                return;
+              }
+              void blob.arrayBuffer().then((coverBytes) => finish({ duration, aspect, coverBytes })).catch(() => finish({ duration, aspect, coverBytes: null }));
+            }, "image/jpeg", 0.82);
+          } catch {
+            finish({ duration, aspect, coverBytes: null });
+          }
+        };
+        if (duration > 0.5) {
+          video.onseeked = capture;
+          try { video.currentTime = Math.min(1, duration * 0.1); } catch { capture(); }
+        } else {
+          video.onloadeddata = capture;
+        }
+      };
+      video.src = url;
+    });
   }
 
   /** Looks up a podcast link and saves the episode (audio + show notes) as a note in the source folder. */
@@ -1153,6 +1420,8 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
       ].join("\n")
       : video.platform === "quark"
       ? `> ${t("网盘视频没有章节。在下面“我的笔记”里写 [12:30] 这样的时间戳，点一下就能跳过去。")}`
+      : (video.platform === "douyin" || video.platform === "xiaohongshu")
+      ? `> ${t("这个平台没有自动章节。在下面“我的笔记”里写 [12:30] 这样的时间戳，点一下就能跳过去。")}`
       : `> ${t("无要点：这个视频没有创作者章节。")}`;
     const description = video.description.trim()
       ? video.description.trim().replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd()).join("  \n")
@@ -1175,11 +1444,20 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
 
   private aspectLookups = new Map<string, Promise<number>>();
 
-  /** Saves the file name read from Quark's player page as the title of a 夸克网盘 video note. */
+  /** Saves the file name read from the player page as the title of a video note. */
   async setVideoTitle(file: TFile, title: string): Promise<void> {
     const clean = title.trim();
     if (!clean) return;
     await this.app.fileManager.processFrontMatter(file, (data: Record<string, unknown>) => { data.title = clean; });
+  }
+
+  /** Saves the detected aspect ratio (width ÷ height) from a live video player to frontmatter. */
+  async setVideoAspect(file: TFile, aspect: number): Promise<void> {
+    if (!Number.isFinite(aspect) || aspect <= 0) return;
+    const rounded = Math.round(aspect * 10000) / 10000;
+    await this.app.fileManager.processFrontMatter(file, (data: Record<string, unknown>) => {
+      if (!Number(data.aspect)) data.aspect = rounded;
+    });
   }
 
   /** Picture shape (width ÷ height) of a video note; looked up once and saved for notes made before it was recorded. */
@@ -1229,6 +1507,20 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
 
   /** Moves a podcast episode note to the trash (recoverable). Followed shows won't re-add it. */
   async deletePodcastEpisodeNote(file: TFile): Promise<void> {
+    await this.app.fileManager.trashFile(file);
+  }
+
+  /** Moves a video note (and its uploaded local video / generated cover, if any) to the trash. */
+  async deleteVideoNote(file: TFile): Promise<void> {
+    const frontmatter = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<string, unknown>;
+    const parent = file.parent?.path ? normalizePath(file.parent.path) : "";
+    for (const key of ["video_file", "local_video", "cover"] as const) {
+      const ref = typeof frontmatter[key] === "string" ? normalizePath(frontmatter[key]) : "";
+      if (!ref || /^https?:\/\//i.test(ref)) continue;
+      if (parent && !ref.startsWith(`${parent}/media/`) && !ref.startsWith(`${parent}/covers/`)) continue;
+      const asset = this.app.vault.getAbstractFileByPath(ref);
+      if (asset instanceof TFile) await this.app.fileManager.trashFile(asset).catch(() => undefined);
+    }
     await this.app.fileManager.trashFile(file);
   }
 
@@ -1319,11 +1611,18 @@ export default class ContentLibraryDashboardPlugin extends Plugin {
     return added;
   }
 
-  /** Moves a music collection note to the trash (recoverable) and forgets its cached snapshot. */
+  /** Moves a music collection note (and its uploaded local audio, if any) to the trash and forgets its cached snapshot. */
   async deleteMusicPlaylistNote(file: TFile, url: string): Promise<void> {
     if (url && this.settings.musicCollectionSnapshots[url]) {
       delete this.settings.musicCollectionSnapshots[url];
       await this.saveSettings(false);
+    }
+    const frontmatter = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<string, unknown>;
+    const localAudio = typeof frontmatter.local_audio === "string" ? normalizePath(frontmatter.local_audio) : "";
+    const parent = file.parent?.path ? normalizePath(file.parent.path) : "";
+    if (localAudio && (!parent || localAudio.startsWith(`${parent}/media/`))) {
+      const asset = this.app.vault.getAbstractFileByPath(localAudio);
+      if (asset instanceof TFile) await this.app.fileManager.trashFile(asset).catch(() => undefined);
     }
     await this.app.fileManager.trashFile(file);
   }

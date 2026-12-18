@@ -14,6 +14,8 @@ import type ContentLibraryDashboardPlugin from "./main";
 import { dateLocale, t } from "./i18n";
 import {
   AI_PROVIDERS,
+  availableProviders,
+  isApiProvider,
   cliSupported,
   detectCli,
   providerInfo,
@@ -25,6 +27,7 @@ import {
   type CliProviderId,
   type CliStatus,
 } from "./ai";
+import { PRO_CHECKOUT_URL } from "./pro";
 
 export const AI_CHAT_VIEW_TYPE = "content-library-ai-chat";
 
@@ -104,11 +107,10 @@ export class AIChatPanel extends Component {
     title.createSpan({ text: t("AI 对话") });
     const actions = titleRow.createDiv({ cls: "cld-ai-actions" });
     const tabs = header.createDiv({ cls: "cld-ai-tabs" });
-    for (const provider of AI_PROVIDERS) {
+    for (const provider of availableProviders()) {
       const tab = tabs.createEl("button", { cls: "cld-ai-tab", text: provider.label });
       tab.toggleClass("is-active", provider.id === this.conversation.provider);
-      const state = provider.id === "deepseek" ? (this.plugin.settings.deepseekApiKey ? "ok" : "off")
-        : this.cliState(provider.id as CliProviderId);
+      const state = this.providerState(provider.id);
       tab.createSpan({ cls: `cld-ai-dot is-${state}`, attr: { "data-provider": provider.id } });
       tab.addEventListener("click", () => this.switchProvider(provider.id));
     }
@@ -237,6 +239,12 @@ export class AIChatPanel extends Component {
     this.sendBtn.setAttr("aria-label", this.run ? t("停止") : t("发送"));
   }
 
+  private providerState(id: AIProviderId): "ok" | "off" | "checking" {
+    if (id === "deepseek") return this.plugin.settings.deepseekApiKey ? "ok" : "off";
+    if (id === "pro") return this.plugin.settings.proLicenseKey ? "ok" : "off";
+    return this.cliState(id);
+  }
+
   private cliState(id: CliProviderId): "ok" | "off" | "checking" {
     const status = this.status.get(id);
     if (!status || status === "checking") return "checking";
@@ -259,6 +267,18 @@ export class AIChatPanel extends Component {
     const card = el.createDiv({ cls: "cld-ai-empty" });
     card.createDiv({ cls: "cld-ai-empty-title", text: info.label });
     card.createEl("p", { text: t(info.note) });
+    if (info.id === "pro") {
+      if (!this.plugin.settings.proLicenseKey) {
+        card.createEl("p", { cls: "cld-ai-warn", text: t("还没有填写 License Key。") });
+        if (PRO_CHECKOUT_URL) {
+          const subscribe = card.createEl("button", { cls: "mod-cta", text: t("订阅 Pro") });
+          subscribe.addEventListener("click", () => window.open(PRO_CHECKOUT_URL, "_blank"));
+        }
+        const button = card.createEl("button", { text: t("去设置填写") });
+        button.addEventListener("click", () => this.plugin.openSettingTab());
+      }
+      return;
+    }
     if (info.id === "deepseek") {
       if (!this.plugin.settings.deepseekApiKey) {
         card.createEl("p", { cls: "cld-ai-warn", text: t("还没有填写 API Key。") });
@@ -415,7 +435,7 @@ export class AIChatPanel extends Component {
   private refreshStatus(): void {
     this.contentEl.querySelectorAll<HTMLElement>(".cld-ai-dot[data-provider]").forEach((dot) => {
       const id = dot.dataset.provider as AIProviderId;
-      const state = id === "deepseek" ? (this.plugin.settings.deepseekApiKey ? "ok" : "off") : this.cliState(id as CliProviderId);
+      const state = this.providerState(id);
       dot.className = `cld-ai-dot is-${state}`;
     });
     if (!this.showHistory && this.messagesEl && this.conversation.messages.length === 0 && !this.run) {
@@ -472,9 +492,10 @@ export class AIChatPanel extends Component {
       history,
       sessionId: conversation.sessionId,
       cwd: vaultPath(this.app),
-      binPath: conversation.provider === "deepseek" ? "" : settings.aiCliPaths[conversation.provider] ?? "",
+      binPath: isApiProvider(conversation.provider) ? "" : settings.aiCliPaths[conversation.provider] ?? "",
       proxy: settings.aiProxy,
-      model: conversation.provider === "deepseek" ? "" : settings.aiCliModels[conversation.provider] ?? "",
+      model: isApiProvider(conversation.provider) ? "" : settings.aiCliModels[conversation.provider] ?? "",
+      proKey: settings.proLicenseKey,
       deepseekKey: settings.deepseekApiKey,
       deepseekModel: settings.deepseekModel,
       onText: (full) => {

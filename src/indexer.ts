@@ -1,6 +1,9 @@
 import { App, normalizePath, TFile } from "obsidian";
 import { t } from "./i18n";
 import type { ContentItem, ContentSource, SourceKind } from "./types";
+import { isBookChapter, isBookIndex } from "./epub";
+
+const BOOK_FILE_EXTENSIONS = new Set(["epub", "txt"]);
 
 const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "flac", "aac", "ogg", "opus"]);
 
@@ -44,17 +47,23 @@ export class VaultContentIndexer {
   sourceStats(folderPath: string): { audio: number; playlists: number; notes: number; total: number } {
     const prefix = normalizePath(folderPath).replace(/\/$/, "");
     if (!prefix) return { audio: 0, playlists: 0, notes: 0, total: 0 };
+    const matched = this.app.vault.getFiles().filter((file) => file.path === prefix || file.path.startsWith(`${prefix}/`));
+    const referencedLocalMusic = new Set<string>();
     let audio = 0;
     let playlists = 0;
     let notes = 0;
-    for (const file of this.app.vault.getFiles()) {
-      if (file.path !== prefix && !file.path.startsWith(`${prefix}/`)) continue;
-      if (AUDIO_EXTENSIONS.has(file.extension.toLowerCase())) audio += 1;
-      else if (file.extension.toLowerCase() === "md") {
-        notes += 1;
-        const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
-        if (firstString(frontmatter?.playlist_url, frontmatter?.playlistUrl, frontmatter?.music_playlist)) playlists += 1;
+    for (const file of matched) {
+      if (file.extension.toLowerCase() !== "md") continue;
+      notes += 1;
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      const localAudio = cleanLink(firstString(frontmatter?.local_audio));
+      if (localAudio) referencedLocalMusic.add(normalizePath(localAudio));
+      if (localAudio || firstString(frontmatter?.playlist_url, frontmatter?.playlistUrl, frontmatter?.music_playlist)) {
+        playlists += 1;
       }
+    }
+    for (const file of matched) {
+      if (AUDIO_EXTENSIONS.has(file.extension.toLowerCase()) && !referencedLocalMusic.has(file.path)) audio += 1;
     }
     return { audio, playlists, notes, total: audio + notes };
   }
@@ -70,10 +79,31 @@ export class VaultContentIndexer {
     const notesByTitle = new Map(
       this.app.vault.getMarkdownFiles().map((file) => [file.basename, file.path]),
     );
-    return this.app.vault
+    // An imported book shows as one card (its index note): chapters stay out of the list,
+    // and so does an .epub that has already been converted.
+    const shelf = source.kind === "book" || source.group === "bookshelf";
+    const files = this.app.vault
       .getFiles()
-      .filter((file) => file.extension === "md" || AUDIO_EXTENSIONS.has(file.extension.toLowerCase()))
+      .filter((file) => file.extension === "md"
+        || (shelf && BOOK_FILE_EXTENSIONS.has(file.extension.toLowerCase()))
+        || AUDIO_EXTENSIONS.has(file.extension.toLowerCase()))
       .filter((file) => !prefix || file.path === prefix || file.path.startsWith(`${prefix}/`))
+      .filter((file) => !isBookChapter(this.app, file));
+    const converted = new Set<string>();
+    const referencedAudio = new Set<string>();
+    for (const file of files) {
+      if (file.extension !== "md") continue;
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (isBookIndex(this.app, file)) {
+        const original: unknown = frontmatter?.bookFile ?? frontmatter?.epub;
+        if (typeof original === "string" && original) converted.add(normalizePath(original));
+      }
+      const localAudio = cleanLink(firstString(frontmatter?.local_audio, frontmatter?.audio, frontmatter?.audioPath));
+      if (localAudio) referencedAudio.add(normalizePath(localAudio));
+    }
+    return files
+      .filter((file) => !BOOK_FILE_EXTENSIONS.has(file.extension.toLowerCase()) || !converted.has(file.path))
+      .filter((file) => !AUDIO_EXTENSIONS.has(file.extension.toLowerCase()) || !referencedAudio.has(file.path))
       .sort((a, b) => b.stat.mtime - a.stat.mtime)
       .slice(0, limit)
       .map((file) => this.toItem(file, source, notesByTitle));
@@ -111,6 +141,7 @@ export class VaultContentIndexer {
       source.coverPath,
     );
     const rawAudio = firstString(
+      frontmatter.local_audio,
       frontmatter.audio,
       frontmatter.audioPath,
       frontmatter.audio_url,
@@ -134,7 +165,7 @@ export class VaultContentIndexer {
       id: file.path,
       file,
       source,
-      kind: isAudioFile ? "podcast" : source.kind,
+      kind: isAudioFile && source.kind !== "music" ? "podcast" : source.kind,
       title,
       subtitle,
       excerpt,

@@ -4,6 +4,7 @@ import {
   MarkdownRenderer,
   Menu,
   Modal,
+  normalizePath,
   Notice,
   Platform,
   requestUrl,
@@ -25,13 +26,14 @@ import {
   type WebPreview,
 } from "./types";
 import type { NetEasePlaylist } from "./main";
-import { isYouTubeUrl, youTubeEmbedUrl } from "./youtube";
-import { netEaseEmbed } from "./netease";
+import { hasYouTubeAuthCookie, isYouTubeUrl, parseYouTubeCookiesDetailed, youTubeEmbedUrl, youTubeWatchUrl, type ParsedYouTubeCookie } from "./youtube";
+import { isMusicShortLink, netEaseEmbed, netEaseSongId, normalizeMusicLink } from "./netease";
 import { extractPodcastUrl, isPodcastShowLink, podcastPlatform, spotifyEmbedUrl, timestampSeconds } from "./podcast";
-import { QUARK_PLACEHOLDER_TITLE, VIDEO_PLATFORM_LABELS, extractVideoUrl, quarkVideoId, videoEmbedUrl, videoFromFrontmatter, videoPlatform, videoUrlAt, type VideoPlatform } from "./video";
+import { DOUYIN_PLACEHOLDER_TITLE, QUARK_PLACEHOLDER_TITLE, VIDEO_PLATFORM_LABELS, XHS_PLACEHOLDER_TITLE, extractVideoUrl, quarkVideoId, videoEmbedUrl, videoFromFrontmatter, videoPlatform, videoUrlAt, type VideoPlatform } from "./video";
 import { SOURCE_LABELS, TIME_LABELS, dateLocale, sourceLabel, t } from "./i18n";
 import { packName } from "./packs";
 import { AIChatPanel } from "./ai-view";
+import { bookChapters, bookIndexForChapter, importBook, isBookIndex } from "./epub";
 
 export const CONTENT_LIBRARY_VIEW_TYPE = "content-library-dashboard-view";
 const ANNOTATION_SOURCE_ID = "system-dashboard-annotations";
@@ -118,13 +120,17 @@ export class ContentLibraryView extends ItemView {
   private youTubeDockPosition: { left: number; top: number } | null = null;
   private youTubeDockMinimized = false;
   private youTubeDockLarge = false;
-  private musicQueue: Array<{ title: string; url: string; duration?: number }> = [];
+  private musicQueue: Array<{ title: string; url: string; duration?: number; audioPath?: string; file?: TFile }> = [];
   private musicQueueIndex = -1;
   private musicQueueTimer: number | null = null;
   private musicQueueToken = 0;
   private dockFrame: HTMLIFrameElement | null = null;
-  /** B站 videos on desktop play in a <webview> of the video page (quality switching needs the full player). */
+  /** Desktop webview for full-page players (YouTube, B站, 夸克网盘) where iframes fail or lack login/quality controls. */
   private dockWebview: BiliWebview | null = null;
+  /** Native <audio> or <video> element inside the floating dock (for uploaded local media). */
+  private dockMedia: HTMLMediaElement | null = null;
+  private dockReload: (() => void) | null = null;
+  private dockLoginButton: HTMLButtonElement | null = null;
   /** The 视频收藏 video currently in the floating player, so timestamps can seek it. */
   private videoDock: { path: string; platform: VideoPlatform; videoId: string; part: number; url: string; loaded: boolean; last: number; pendingSeek: number | null } | null = null;
   /** Video plays in place at the top of its note (true) or in the small floating window (false). */
@@ -134,6 +140,8 @@ export class ContentLibraryView extends ItemView {
   private videoAnchorObserver: ResizeObserver | null = null;
   private videoSyncQueued = false;
   private quarkLoginOpen = false;
+  private youTubeLoginOpen = false;
+  private youTubeLoginNoticeShown = false;
   /** Audio element of the player on the open reading page (podcast links seek it from show notes). */
   private readingAudio: HTMLAudioElement | null = null;
   private inspirationOffset = 0;
@@ -215,6 +223,7 @@ export class ContentLibraryView extends ItemView {
       shell.style.setProperty("--cld-glass-background", `url("${glassBackground}")`);
     }
     if (pack) this.plugin.packs.applyToElement(shell, pack);
+    this.plugin.applyGlass(shell);
     const podcastHome = !this.detailOpen && this.isPodcastMode();
     const musicHome = !this.detailOpen && this.isMusicMode();
     // The layout gets its own size container so its responsive rules follow the space
@@ -256,9 +265,8 @@ export class ContentLibraryView extends ItemView {
 
   private isPodcastMode(): boolean {
     const source = this.activeSource();
-    return Boolean(source && (
-      source.kind === "podcast" || this.plugin.indexer.sourceStats(source.folder).audio > 0
-    ));
+    if (!source || source.kind === "music" || source.kind === "video" || source.kind === "podlink") return false;
+    return source.kind === "podcast" || this.plugin.indexer.sourceStats(source.folder).audio > 0;
   }
 
   private isMusicMode(): boolean {
@@ -496,6 +504,13 @@ export class ContentLibraryView extends ItemView {
       });
     }
     if (!podcastMode) {
+      if (source && (source.kind === "book" || source.group === "bookshelf")) {
+        const add = actions.createEl("button", { cls: "cld-topbar-text-button", attr: { type: "button" } });
+        setIcon(add.createSpan(), "book-plus");
+        add.createSpan({ text: t("导入书籍") });
+        add.setAttr("title", t("支持 EPUB 和 TXT"));
+        add.addEventListener("click", () => this.pickBooks(source));
+      }
       if (source && source.id !== ANNOTATION_SOURCE_ID) {
         const create = actions.createEl("button", { cls: "cld-topbar-text-button", attr: { type: "button" } });
         const createIcon = create.createSpan();
@@ -652,15 +667,17 @@ export class ContentLibraryView extends ItemView {
     for (const item of episodes) this.renderContentCard(grid, item);
   }
 
-  /** 视频收藏: YouTube and Bilibili videos saved as notes with timestamped key points. */
+  /** 视频收藏: YouTube, Bilibili, Quark Drive and uploaded local videos saved as notes with timestamped key points. */
   private renderVideoLibrary(main: HTMLElement, source: ContentSource, items: ContentItem[]): void {
     const videos = items.filter((item) => item.file.extension === "md");
     const sectionHead = main.createDiv({ cls: "cld-section-head cld-music-section-head" });
     const heading = sectionHead.createDiv();
     heading.createEl("strong", { text: t("视频收藏") });
-    heading.createEl("p", { text: t("粘贴 YouTube、B站或夸克网盘的视频链接；有创作者章节的视频会自动生成带时间戳的要点") });
+    heading.createEl("p", { text: t("粘贴 YouTube、B站、抖音、小红书或夸克网盘链接，也可上传本地视频；有创作者章节的视频会自动生成带时间戳的要点") });
     const actions = sectionHead.createDiv({ cls: "cld-music-section-actions" });
     actions.createEl("small", { text: t("{count} 个视频", { count: videos.length }) });
+    const upload = actions.createEl("button", { cls: "cld-text-button", text: t("上传本地视频"), attr: { type: "button", title: t("支持 MP4、MOV、WebM、M4V、MKV") } });
+    upload.addEventListener("click", () => this.pickLocalVideos(source));
     const add = actions.createEl("button", { cls: "cld-text-button mod-cta", text: t("添加视频"), attr: { type: "button" } });
     add.addEventListener("click", () => {
       new VideoLinkModal(this.app, source.name, async (link, title) => {
@@ -670,6 +687,7 @@ export class ContentLibraryView extends ItemView {
           notice.hide();
           if (existed) new Notice(t("这个视频已经收藏过了：{name}", { name: file.basename }), 5000);
           else if (video.platform === "quark") new Notice(t("已添加：{name}。第一次播放时请先在播放器里登录夸克网盘。", { name: file.basename }), 6000);
+          else if (video.platform === "douyin" || video.platform === "xiaohongshu") new Notice(t("已添加：{name}。如果播放时提示登录，点右上角登录一次即可。", { name: file.basename }), 5000);
           else if (video.chapters.length) new Notice(t("已添加：{name}（{count} 个要点）", { name: file.basename, count: video.chapters.length }), 5000);
           else new Notice(t("已添加：{name}。这个视频没有创作者章节，暂时没有要点。", { name: file.basename }), 6000);
           await this.refresh();
@@ -682,11 +700,56 @@ export class ContentLibraryView extends ItemView {
     if (!videos.length) {
       const empty = main.createDiv({ cls: "cld-empty cld-glass" });
       empty.createEl("strong", { text: t("还没有视频") });
-      empty.createEl("p", { text: t("点击右上角“添加视频”，粘贴 YouTube 或 B站的分享链接即可。") });
+      empty.createEl("p", { text: t("点击右上角“添加视频”粘贴链接，或点“上传本地视频”导入电脑里的视频文件。") });
       return;
     }
     const grid = main.createDiv({ cls: "cld-library-grid cld-recent-grid" });
     for (const item of videos) this.renderContentCard(grid, item);
+  }
+
+  private pickLocalVideos(source: ContentSource): void {
+    const input = this.contentEl.ownerDocument.createElement("input");
+    input.type = "file";
+    input.accept = "video/*,.mp4,.mov,.webm,.m4v,.mkv,.ogv";
+    input.multiple = true;
+    input.addEventListener("change", async () => {
+      const selected = Array.from(input.files ?? []);
+      if (!selected.length) return;
+      let added = 0;
+      for (const file of selected) {
+        const notice = new Notice(t("正在导入视频：{name}…", { name: file.name }), 0);
+        try {
+          await this.plugin.importLocalVideo(source, file);
+          added += 1;
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : t("导入失败：{name}", { name: file.name }), 6000);
+        } finally {
+          notice.hide();
+        }
+      }
+      if (added) {
+        new Notice(t("已导入 {count} 个本地视频", { count: added }));
+        await this.refresh();
+      }
+    }, { once: true });
+    input.click();
+  }
+
+  private resolveVaultMedia(path: string, origin?: TFile): string {
+    const resolved = this.plugin.indexer.resolveResource(path, origin);
+    if (resolved) return resolved;
+    const normalized = normalizePath(path.replace(/^\/+/, ""));
+    return normalized ? this.app.vault.adapter.getResourcePath(normalized) : "";
+  }
+
+  private openLocalVaultFile(path: string): void {
+    const normalized = normalizePath(path.replace(/^\/+/, ""));
+    const host = this.app as unknown as { openWithDefaultApp?: (filePath: string) => void };
+    if (normalized && typeof host.openWithDefaultApp === "function") {
+      host.openWithDefaultApp(normalized);
+      return;
+    }
+    new Notice(t("文件路径：{path}", { path: normalized || path }));
   }
 
   private videoOf(item: ContentItem): { platform: VideoPlatform; videoId: string; part: number; url: string } | null {
@@ -744,8 +807,30 @@ export class ContentLibraryView extends ItemView {
         openSiteLogin(this.app, t("登录夸克网盘"), "https://pan.quark.cn/", isQuarkLoggedInUrl, () => this.reloadVideoDock(item));
       });
     }
-    const open = buttons.createEl("button", { cls: "cld-text-button", text: t("浏览器打开 ↗"), attr: { type: "button" } });
+    if (video?.platform === "youtube" && Platform.isDesktopApp) {
+      const login = buttons.createEl("button", { cls: "cld-text-button", text: t("登录 YouTube"), attr: { type: "button", title: t("遇到 YouTube 要求登录验证时，在这里登录一次即可") } });
+      login.addEventListener("click", () => {
+        this.openYouTubeLogin(() => this.reloadVideoDock(item));
+      });
+    }
+    if (video?.platform === "douyin" && Platform.isDesktopApp) {
+      const login = buttons.createEl("button", { cls: "cld-text-button", text: t("登录抖音"), attr: { type: "button", title: t("遇到抖音要求登录时，在这里扫码登录一次即可") } });
+      login.addEventListener("click", () => {
+        this.openShortVideoLogin("douyin", () => this.reloadVideoDock(item));
+      });
+    }
+    if (video?.platform === "xiaohongshu" && Platform.isDesktopApp) {
+      const login = buttons.createEl("button", { cls: "cld-text-button", text: t("登录小红书"), attr: { type: "button", title: t("遇到小红书要求登录时，在这里扫码登录一次即可") } });
+      login.addEventListener("click", () => {
+        this.openShortVideoLogin("xiaohongshu", () => this.reloadVideoDock(item));
+      });
+    }
+    const open = buttons.createEl("button", { cls: "cld-text-button", text: video?.platform === "local" ? t("系统播放器打开 ↗") : t("浏览器打开 ↗"), attr: { type: "button" } });
     open.addEventListener("click", () => {
+      if (video?.platform === "local") {
+        this.openLocalVaultFile(video.url);
+        return;
+      }
       const at = this.videoDock?.path === item.file.path ? this.videoDock.last : 0;
       void openExternalUrl(video ? videoUrlAt(video.url, video.platform, at) : item.externalUrl);
     });
@@ -762,8 +847,9 @@ export class ContentLibraryView extends ItemView {
     stage.addEventListener("click", start);
     stage.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); start(); } });
     // Opening a video note shows its player, without interrupting something already playing.
-    // (On mobile a 夸克网盘 video can only open in the browser, so it waits for a tap there.)
-    if (!this.youTubeDock && !(video.platform === "quark" && !Platform.isDesktopApp)) this.playVideoInDock(item, undefined, false);
+    // (On mobile webview-only platforms can only open in the browser, so they wait for a tap there.)
+    const webviewOnly = video.platform === "quark" || video.platform === "douyin" || video.platform === "xiaohongshu";
+    if (!this.youTubeDock && !(webviewOnly && !Platform.isDesktopApp)) this.playVideoInDock(item, undefined, false);
     updateMode();
     this.syncVideoDock();
   }
@@ -773,8 +859,17 @@ export class ContentLibraryView extends ItemView {
     const current = this.videoDock;
     if (current && current.path === item.file.path && this.dockWebview?.isConnected) {
       current.loaded = false;
-      if (current.platform === "quark") current.pendingSeek = current.last || null;
-      this.dockWebview.setAttribute("src", current.platform === "quark" ? current.url : biliPageUrl(current.videoId, current.part, current.last));
+      if (current.platform === "quark" || current.platform === "douyin" || current.platform === "xiaohongshu") current.pendingSeek = current.last || null;
+      const nextUrl = (current.platform === "quark" || current.platform === "douyin" || current.platform === "xiaohongshu")
+        ? current.url
+        : current.platform === "youtube"
+          ? youTubeWatchUrl(current.url, { start: current.last, keepList: false })
+          : biliPageUrl(current.videoId, current.part, current.last);
+      if (this.dockWebview.getAttribute("src") === nextUrl && typeof this.dockWebview.reload === "function") {
+        this.dockWebview.reload();
+      } else {
+        this.dockWebview.setAttribute("src", nextUrl);
+      }
       return;
     }
     if (current && current.path === item.file.path && this.dockFrame?.isConnected) {
@@ -791,6 +886,7 @@ export class ContentLibraryView extends ItemView {
       this.youTubeDock?.style.setProperty("--cld-video-aspect", String(aspect));
     }
     this.syncVideoDock();
+    window.requestAnimationFrame(() => this.syncVideoDock());
   }
 
   private setVideoAnchor(path: string, el: HTMLElement): void {
@@ -845,6 +941,21 @@ export class ContentLibraryView extends ItemView {
       return;
     }
     const current = this.videoDock;
+    if (current && current.path === item.file.path && this.dockMedia?.isConnected) {
+      if (this.youTubeDockMinimized) {
+        this.youTubeDockMinimized = false;
+        this.youTubeDock?.removeClass("is-minimized");
+      }
+      if (seconds === undefined) return;
+      current.last = seconds;
+      if (this.dockMedia.readyState >= 1) {
+        this.dockMedia.currentTime = seconds;
+        void this.dockMedia.play().catch(() => undefined);
+      } else {
+        current.pendingSeek = seconds;
+      }
+      return;
+    }
     if (current && current.path === item.file.path && this.dockWebview?.isConnected) {
       if (this.youTubeDockMinimized) {
         this.youTubeDockMinimized = false;
@@ -854,6 +965,7 @@ export class ContentLibraryView extends ItemView {
       current.last = seconds;
       if (current.loaded) void this.dockWebview.executeJavaScript(webSeekScript(seconds)).catch(() => undefined);
       else if (current.platform === "bilibili") this.dockWebview.setAttribute("src", biliPageUrl(current.videoId, current.part, seconds));
+      else if (current.platform === "youtube") this.dockWebview.setAttribute("src", youTubeWatchUrl(current.url, { start: seconds, keepList: false }));
       else current.pendingSeek = seconds;
       return;
     }
@@ -877,15 +989,97 @@ export class ContentLibraryView extends ItemView {
     this.stopMusicQueue();
     const start = seconds ?? 0;
     const src = videoEmbedUrl(video.platform, video.videoId, video.part, start, autoplay || seconds !== undefined);
-    if (video.platform === "quark" && !Platform.isDesktopApp) {
+    if ((video.platform === "quark" || video.platform === "douyin" || video.platform === "xiaohongshu") && !Platform.isDesktopApp) {
       void openExternalUrl(video.url);
       return;
     }
-    const state = { path: item.file.path, ...video, loaded: false, last: start, pendingSeek: video.platform === "quark" && start > 0 ? start : null as number | null };
+    const needsPendingSeek = video.platform === "quark" || video.platform === "local" || video.platform === "douyin" || video.platform === "xiaohongshu";
+    const state = { path: item.file.path, ...video, loaded: false, last: start, pendingSeek: needsPendingSeek && start > 0 ? start : null as number | null };
     const playNow = autoplay || seconds !== undefined;
     let webview: BiliWebview | null = null;
-    if (video.platform === "bilibili" && Platform.isDesktopApp) {
+    let dockOptions: { onLogin?: () => void; loginLabel?: string; onReload?: () => void; media?: HTMLMediaElement | null; externalLabel?: string; onExternal?: () => void } = {};
+    if (video.platform === "local") {
+      const mediaUrl = this.resolveVaultMedia(video.url, item.file);
+      if (!mediaUrl) {
+        new Notice(t("找不到这个本地视频文件：{path}", { path: video.url }), 6000);
+        return;
+      }
+      const videoEl = document.createElement("video");
+      videoEl.src = mediaUrl;
+      videoEl.controls = true;
+      videoEl.playsInline = true;
+      videoEl.preload = "metadata";
+      videoEl.addEventListener("loadedmetadata", () => {
+        state.loaded = true;
+        const target = state.pendingSeek ?? (start > 0 ? start : null);
+        state.pendingSeek = null;
+        if (target !== null) videoEl.currentTime = target;
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          const aspect = Math.round((videoEl.videoWidth / videoEl.videoHeight) * 10000) / 10000;
+          this.youTubeDock?.style.setProperty("--cld-video-aspect", String(aspect));
+        }
+        if (playNow) void videoEl.play().catch(() => undefined);
+      }, { once: true });
+      videoEl.addEventListener("timeupdate", () => {
+        state.last = videoEl.currentTime;
+      });
+      dockOptions = {
+        media: videoEl,
+        externalLabel: t("系统播放器打开 ↗"),
+        onExternal: () => this.openLocalVaultFile(video.url),
+      };
+    } else if (video.platform === "bilibili" && Platform.isDesktopApp) {
       webview = createBiliWebview(video.videoId, video.part, start, playNow, () => { state.loaded = true; });
+    } else if (video.platform === "youtube" && Platform.isDesktopApp) {
+      const watchUrl = youTubeWatchUrl(video.url, { start, keepList: false });
+      if (watchUrl) {
+        webview = createYouTubeWebview({
+          url: watchUrl,
+          autoplay: playNow,
+          mode: "video",
+          onReady: () => { state.loaded = true; },
+          onLoginNeeded: () => this.notifyYouTubeLoginNeeded(),
+          onRequestLogin: () => this.openYouTubeLogin(() => this.reloadVideoDock(item)),
+        });
+        dockOptions = {
+          onLogin: () => this.openYouTubeLogin(() => this.reloadVideoDock(item)),
+          onReload: () => this.reloadVideoDock(item),
+        };
+      }
+    } else if ((video.platform === "douyin" || video.platform === "xiaohongshu") && Platform.isDesktopApp) {
+      const sitePlatform = video.platform;
+      webview = createShortVideoWebview({
+        platform: sitePlatform,
+        url: video.url,
+        autoplay: playNow,
+        onReady: (view) => {
+          state.loaded = true;
+          if (state.pendingSeek !== null) {
+            void view.executeJavaScript(webSeekScript(state.pendingSeek)).catch(() => undefined);
+            state.pendingSeek = null;
+          }
+        },
+        onAspect: (detected) => {
+          if (detected <= 0) return;
+          if (this.videoAnchor?.path === item.file.path && this.videoAnchor.el.isConnected) {
+            this.applyVideoAspect(this.videoAnchor.el, detected);
+          } else if (this.videoDock?.path === item.file.path) {
+            this.youTubeDock?.style.setProperty("--cld-video-aspect", String(detected));
+          }
+          void this.plugin.setVideoAspect(item.file, detected);
+        },
+        onTitle: (detectedTitle) => {
+          void this.adoptShortVideoTitle(item, sitePlatform, detectedTitle);
+        },
+        onRequestLogin: () => {
+          this.openShortVideoLogin(sitePlatform, () => this.reloadVideoDock(item));
+        },
+      });
+      dockOptions = {
+        onLogin: () => this.openShortVideoLogin(sitePlatform, () => this.reloadVideoDock(item)),
+        loginLabel: sitePlatform === "douyin" ? t("登录抖音") : t("登录小红书"),
+        onReload: () => this.reloadVideoDock(item),
+      };
     } else if (video.platform === "quark") {
       webview = createQuarkWebview(video.url, playNow, (view) => {
         state.loaded = true;
@@ -904,7 +1098,7 @@ export class ContentLibraryView extends ItemView {
         });
       });
     }
-    this.openPlayerDock(item.title, src, () => videoUrlAt(state.url, state.platform, state.last), null, false, webview);
+    this.openPlayerDock(item.title, src, () => videoUrlAt(state.url, state.platform, state.last), null, false, webview, dockOptions);
     this.videoDock = state;
     this.youTubeDock?.addClass("is-video");
     const aspect = Number(this.app.metadataCache.getFileCache(item.file)?.frontmatter?.aspect) || 0;
@@ -931,10 +1125,25 @@ export class ContentLibraryView extends ItemView {
     }
   }
 
+  /** Replaces placeholder titles ("抖音视频" / "小红书视频") with the real title read from the player page. */
+  private async adoptShortVideoTitle(item: ContentItem, platform: "douyin" | "xiaohongshu", detected: string): Promise<void> {
+    const clean = detected.trim();
+    if (!clean) return;
+    const current = String(this.app.metadataCache.getFileCache(item.file)?.frontmatter?.title || "");
+    const placeholder = platform === "douyin" ? DOUYIN_PLACEHOLDER_TITLE : XHS_PLACEHOLDER_TITLE;
+    if (current && current !== placeholder && current !== t(placeholder)) return;
+    try {
+      await this.plugin.setVideoTitle(item.file, clean);
+      new Notice(t("已识别视频名称：{name}", { name: clean }));
+    } catch {
+      // Keep placeholder.
+    }
+  }
+
   private confirmDeleteVideo(item: ContentItem): void {
     new ConfirmDeleteModal(this.app, item.title, async () => {
       if (this.videoDock?.path === item.file.path) this.closeYouTubeDock();
-      await this.plugin.deletePodcastEpisodeNote(item.file);
+      await this.plugin.deleteVideoNote(item.file);
       if (this.selected?.id === item.id) {
         this.selected = null;
         this.detailOpen = false;
@@ -1000,65 +1209,108 @@ export class ContentLibraryView extends ItemView {
   }
 
   private async renderMusicLibrary(main: HTMLElement, items: ContentItem[]): Promise<void> {
-    const playlists = items.filter((item) => Boolean(item.playlistUrl));
+    const playlists = items.filter((item) => Boolean(item.playlistUrl || item.audioPath));
     const sectionHead = main.createDiv({ cls: "cld-section-head cld-music-section-head" });
     const heading = sectionHead.createDiv();
     heading.createEl("strong", { text: t("音乐收藏") });
-    heading.createEl("p", { text: t("支持网易云、QQ 音乐和 YouTube 链接；网易云和 YouTube 可以直接在这里播放") });
+    heading.createEl("p", { text: t("支持网易云、QQ 音乐、YouTube 链接和本地音频；网易云、YouTube 和本地音频可以直接在这里播放") });
     const actions = sectionHead.createDiv({ cls: "cld-music-section-actions" });
-    actions.createEl("small", { text: t("{count} 个歌单", { count: playlists.length }) });
+    actions.createEl("small", { text: t("{count} 项收藏", { count: playlists.length }) });
     if (playlists.length) {
       const playAll = actions.createEl("button", { cls: "cld-text-button mod-cta", text: t("▶ 顺序循环播放"), attr: { type: "button", title: t("从上到下依次播放收藏，播完回到第一个") } });
       playAll.addEventListener("click", () => void this.startCollectionQueue(playlists));
     }
-    const add = actions.createEl("button", { cls: "cld-text-button", text: t("添加歌单"), attr: { type: "button" } });
+    if (Platform.isDesktopApp && playlists.some((item) => isYouTubeUrl(item.playlistUrl))) {
+      const loginYt = actions.createEl("button", { cls: "cld-text-button", text: t("登录 YouTube"), attr: { type: "button", title: t("遇到 YouTube 要求登录验证时，在这里登录一次即可") } });
+      loginYt.addEventListener("click", () => this.openYouTubeLogin());
+    }
+    const upload = actions.createEl("button", { cls: "cld-text-button", text: t("上传本地音频"), attr: { type: "button", title: t("支持 MP3、M4A、WAV、FLAC、AAC、OGG") } });
+    upload.addEventListener("click", () => {
+      const source = this.activeSource();
+      if (source) this.pickLocalMusic(source);
+    });
+    const add = actions.createEl("button", { cls: "cld-text-button", text: t("添加音乐"), attr: { type: "button" } });
     add.addEventListener("click", () => {
       const source = this.activeSource();
       if (!source) return;
-      new MusicPlaylistModal(this.app, source.name, async (url, customTitle) => {
+      new MusicPlaylistModal(this.app, source.name, async (shared, customTitle) => {
+        const url = await this.plugin.resolveMusicShareLink(shared);
+        if (!isSupportedMusicUrl(url)) throw new Error(t("没能识别这个链接。请在音乐 App 里点“分享 → 复制链接”后再粘贴。"));
         const playlist = await this.loadMusicCollection(url);
-        const fallbackName = isYouTubeUrl(url) ? t("YouTube 视频") : isQqMusicUrl(url) ? t("QQ音乐歌单") : t("网易云歌单");
-        const file = await this.plugin.createMusicPlaylistNote(source, url, customTitle || playlist?.title || fallbackName);
-        new Notice(t("已添加歌单：{name}", { name: file.basename }));
+        const isSong = playlist?.collectionType === "song" || Boolean(netEaseSongId(url));
+        const fallbackName = isYouTubeUrl(url) ? t("YouTube 视频") : isQqMusicUrl(url) ? t("QQ音乐歌单") : isSong ? t("网易云单曲") : t("网易云歌单");
+        const name = customTitle || (playlist?.collectionType === "song" && playlist.creator ? `${playlist.title} - ${playlist.creator}` : playlist?.title) || fallbackName;
+        const file = await this.plugin.createMusicPlaylistNote(source, url, name);
+        new Notice(t("已添加：{name}", { name: file.basename }));
         await this.refresh();
       }).open();
     });
     if (!playlists.length) {
       const empty = main.createDiv({ cls: "cld-empty cld-glass" });
-      empty.createEl("h3", { text: t("还没有歌单") });
-      empty.createEl("p", { text: t("在音乐收藏文件夹里新建 Markdown 文件，并填写 playlist_url。") });
+      empty.createEl("h3", { text: t("还没有收藏的音乐") });
+      empty.createEl("p", { text: t("点击右上角“添加音乐”粘贴链接，或点“上传本地音频”导入电脑里的音乐文件。") });
       return;
     }
     const detailItem = playlists.find((item) => item.file.path === this.musicDetailItemPath);
     if (detailItem) {
-      const playlist = await this.loadMusicCollection(detailItem.playlistUrl);
-      const preview = playlist?.cover ? null : await this.plugin.getWebPreview(detailItem.playlistUrl);
+      const playlist = detailItem.playlistUrl ? await this.loadMusicCollection(detailItem.playlistUrl) : null;
+      const preview = (!detailItem.playlistUrl || playlist?.cover) ? null : await this.plugin.getWebPreview(detailItem.playlistUrl);
       await this.renderMusicPlaylist(main, detailItem, playlist, preview);
       return;
     }
     const grid = main.createDiv({ cls: "cld-music-card-grid" });
     for (const item of playlists) {
-      const playlist = await this.loadMusicCollection(item.playlistUrl);
-      const preview = playlist?.cover ? null : await this.plugin.getWebPreview(item.playlistUrl);
+      const playlist = item.playlistUrl ? await this.loadMusicCollection(item.playlistUrl) : null;
+      const preview = (!item.playlistUrl || playlist?.cover) ? null : await this.plugin.getWebPreview(item.playlistUrl);
       this.renderMusicPlaylistCard(grid, item, playlist, preview);
     }
   }
 
+  private pickLocalMusic(source: ContentSource): void {
+    const input = this.contentEl.ownerDocument.createElement("input");
+    input.type = "file";
+    input.accept = "audio/*,.mp3,.m4a,.wav,.flac,.aac,.ogg,.opus";
+    input.multiple = true;
+    input.addEventListener("change", async () => {
+      const selected = Array.from(input.files ?? []);
+      if (!selected.length) return;
+      let added = 0;
+      for (const file of selected) {
+        const notice = new Notice(t("正在导入音频：{name}…", { name: file.name }), 0);
+        try {
+          await this.plugin.importLocalMusic(source, file);
+          added += 1;
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : t("导入失败：{name}", { name: file.name }), 6000);
+        } finally {
+          notice.hide();
+        }
+      }
+      if (added) {
+        new Notice(t("已导入 {count} 首本地音频", { count: added }));
+        await this.refresh();
+      }
+    }, { once: true });
+    input.click();
+  }
+
   private renderMusicPlaylistCard(parent: HTMLElement, item: ContentItem, playlist: NetEasePlaylist | null, preview: WebPreview | null): void {
+    const isLocal = !item.playlistUrl && Boolean(item.audioPath);
     const card = parent.createEl("button", { cls: "cld-music-card cld-glass", attr: { type: "button", "aria-label": t("打开{title}", { title: item.title }) } });
     const cover = card.createDiv({ cls: "cld-music-card-cover" });
     const coverUrl = playlist?.cover || item.cover || preview?.image || "";
     if (coverUrl) cover.style.backgroundImage = `url("${coverUrl.replace(/"/g, "%22")}")`;
     else {
       setIcon(cover.createSpan(), "music-2");
-      cover.createEl("small", { text: t("音乐") });
+      cover.createEl("small", { text: isLocal ? t("本地") : t("音乐") });
     }
     const copy = card.createDiv({ cls: "cld-music-card-copy" });
-    const platform = musicPlatformLabel(item.playlistUrl);
-    const contentType = playlist?.collectionType === "video" ? t("视频") : playlist?.collectionType === "song" ? t("单曲") : playlist?.collectionType === "album" ? t("专辑") : isNetEaseProgramUrl(item.playlistUrl) ? t("节目") : t("歌单");
+    const ext = isLocal ? (item.audioPath.match(/\.([a-z0-9]+)$/i)?.[1]?.toUpperCase() || t("音频")) : "";
+    const platform = isLocal ? t("本地音频") : musicPlatformLabel(item.playlistUrl);
+    const contentType = isLocal ? ext : playlist?.collectionType === "video" ? t("视频") : playlist?.collectionType === "song" ? t("单曲") : playlist?.collectionType === "album" ? t("专辑") : isNetEaseProgramUrl(item.playlistUrl) ? t("节目") : t("歌单");
     copy.createEl("small", { text: `${platform} · ${contentType}` });
     copy.createEl("h3", { text: item.title });
-    copy.createEl("p", { text: playlist ? t("{count} 条内容 · 点击查看", { count: playlist.trackCount }) : t("点击查看详情") });
+    copy.createEl("p", { text: isLocal ? t("本地文件 · 点击播放") : playlist?.collectionType === "song" ? playlist.creator : playlist ? t("{count} 条内容 · 点击查看", { count: playlist.trackCount }) : t("点击查看详情") });
     card.addEventListener("click", () => {
       this.musicDetailItemPath = item.file.path;
       void this.refresh();
@@ -1066,13 +1318,15 @@ export class ContentLibraryView extends ItemView {
     card.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       const menu = new Menu();
-      menu.addItem((menuItem) => menuItem.setTitle(t("编辑名称")).setIcon("pencil").onClick(() => this.openMusicPlaylistNameEditor(item)));
+      if (isLocal) menu.addItem((menuItem) => menuItem.setTitle(t("在这里播放")).setIcon("play").onClick(() => this.openLocalAudioDock(item.title, item.audioPath, item.file)));
+      if (item.file.extension === "md") menu.addItem((menuItem) => menuItem.setTitle(t("编辑名称")).setIcon("pencil").onClick(() => this.openMusicPlaylistNameEditor(item)));
       menu.addItem((menuItem) => menuItem.setTitle(t("删除")).setIcon("trash-2").onClick(() => this.confirmDeleteMusicItem(item)));
       menu.showAtMouseEvent(event);
     });
   }
 
   private async renderMusicPlaylist(parent: HTMLElement, item: ContentItem, playlist: NetEasePlaylist | null, preview: WebPreview | null): Promise<void> {
+    const isLocal = !item.playlistUrl && Boolean(item.audioPath);
     const back = parent.createEl("button", { cls: "cld-text-button cld-music-back", text: t("‹ 返回音乐收藏"), attr: { type: "button" } });
     back.addEventListener("click", () => {
       this.musicDetailItemPath = null;
@@ -1085,7 +1339,7 @@ export class ContentLibraryView extends ItemView {
     if (coverUrl) cover.style.backgroundImage = `url("${coverUrl.replace(/"/g, "%22")}")`;
     else {
       setIcon(cover.createSpan(), "music-2");
-      cover.createEl("small", { text: t("网易云歌单") });
+      cover.createEl("small", { text: isLocal ? t("本地音频") : t("网易云歌单") });
     }
     const expanded = this.expandedMusicPlaylists.has(item.file.path);
     cover.setAttr("role", "button");
@@ -1102,28 +1356,47 @@ export class ContentLibraryView extends ItemView {
       cover.click();
     });
     const copy = head.createDiv({ cls: "cld-music-playlist-copy" });
-    const platform = musicPlatformLabel(item.playlistUrl);
-    const contentType = playlist?.collectionType === "video" ? t("视频") : playlist?.collectionType === "song" ? t("单曲") : playlist?.collectionType === "album" ? t("专辑") : isNetEaseProgramUrl(item.playlistUrl) ? t("节目") : t("歌单");
+    const ext = isLocal ? (item.audioPath.match(/\.([a-z0-9]+)$/i)?.[1]?.toUpperCase() || t("音频")) : "";
+    const platform = isLocal ? t("本地音频") : musicPlatformLabel(item.playlistUrl);
+    const contentType = isLocal ? ext : playlist?.collectionType === "video" ? t("视频") : playlist?.collectionType === "song" ? t("单曲") : playlist?.collectionType === "album" ? t("专辑") : isNetEaseProgramUrl(item.playlistUrl) ? t("节目") : t("歌单");
     copy.createEl("small", { text: `${platform} · ${contentType}` });
-    const title = copy.createEl("h3", { text: item.title, attr: { title: t("点击编辑名称") } });
-    title.addEventListener("click", () => this.openMusicPlaylistNameEditor(item));
-    const fallbackText = isNetEaseProgramUrl(item.playlistUrl)
-      ? t("这是网易云节目链接，不是标准歌单；点击后打开对应页面")
-      : isQqMusicUrl(item.playlistUrl)
-        ? t("QQ 音乐歌单 · 点击后在 QQ 音乐 App 打开")
-        : t("歌单暂时无法同步，仍可打开原始链接");
+    const title = copy.createEl("h3", { text: item.title, attr: { title: item.file.extension === "md" ? t("点击编辑名称") : "" } });
+    if (item.file.extension === "md") title.addEventListener("click", () => this.openMusicPlaylistNameEditor(item));
+    const fallbackText = isLocal
+      ? item.audioPath
+      : isNetEaseProgramUrl(item.playlistUrl)
+        ? t("这是网易云节目链接，不是标准歌单；点击后打开对应页面")
+        : isQqMusicUrl(item.playlistUrl)
+          ? t("QQ 音乐歌单 · 点击后在 QQ 音乐 App 打开")
+          : t("歌单暂时无法同步，仍可打开原始链接");
     copy.createEl("p", { text: playlist ? `${playlist.creator} · ${t("{count} 首歌曲", { count: playlist.trackCount })}` : fallbackText });
     const actions = head.createDiv({ cls: "cld-music-playlist-actions" });
-    const edit = actions.createEl("button", { cls: "cld-text-button", text: t("编辑名称"), attr: { type: "button" } });
-    edit.addEventListener("click", (event) => {
-      event.stopPropagation();
-      this.openMusicPlaylistNameEditor(item);
-    });
+    if (item.file.extension === "md") {
+      const edit = actions.createEl("button", { cls: "cld-text-button", text: t("编辑名称"), attr: { type: "button" } });
+      edit.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.openMusicPlaylistNameEditor(item);
+      });
+    }
     const remove = actions.createEl("button", { cls: "cld-text-button mod-warning", text: t("删除"), attr: { type: "button" } });
     remove.addEventListener("click", (event) => {
       event.stopPropagation();
       this.confirmDeleteMusicItem(item);
     });
+    if (isLocal) {
+      const play = actions.createEl("button", { cls: "cld-text-button mod-cta", text: t("在这里播放"), attr: { type: "button" } });
+      play.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.openLocalAudioDock(item.title, item.audioPath, item.file);
+      });
+      const openFile = actions.createEl("button", { cls: "cld-text-button", text: t("系统打开 ↗"), attr: { type: "button" } });
+      openFile.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.openLocalVaultFile(item.audioPath);
+      });
+      card.createEl("small", { cls: "cld-music-track-more", text: t("本地音频，播放器会停靠在面板右下角，切换页面也不会停。单曲播放时会自动循环。") });
+      return;
+    }
     const isNetEase = !isQqMusicUrl(item.playlistUrl) && !isYouTubeUrl(item.playlistUrl);
     const listEmbed = isNetEase ? netEaseEmbed(item.playlistUrl) : null;
     const queueTracks = isNetEase && playlist?.tracks.length
@@ -1147,12 +1420,20 @@ export class ContentLibraryView extends ItemView {
         event.stopPropagation();
         this.openYouTubeDock(item.title, item.playlistUrl);
       });
+      if (Platform.isDesktopApp) {
+        const login = actions.createEl("button", { cls: "cld-text-button", text: t("登录 YouTube"), attr: { type: "button", title: t("遇到 YouTube 要求登录验证时，在这里登录一次即可") } });
+        login.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.openYouTubeLogin();
+        });
+      }
       const browser = actions.createEl("button", { cls: "cld-text-button", text: t("浏览器打开 ↗"), attr: { type: "button" } });
       browser.addEventListener("click", (event) => {
         event.stopPropagation();
         void openExternalUrl(item.playlistUrl);
       });
-      card.createEl("small", { cls: "cld-music-track-more", text: youTubeEmbedUrl(item.playlistUrl)
+      const canPlay = Platform.isDesktopApp ? Boolean(youTubeWatchUrl(item.playlistUrl)) : Boolean(youTubeEmbedUrl(item.playlistUrl));
+      card.createEl("small", { cls: "cld-music-track-more", text: canPlay
         ? t("播放器会停靠在面板右下角，切换页面也不会停。单个视频会自动循环。")
         : t("这是 YouTube 自动生成的合辑，无法嵌入播放。请粘贴单个视频或自建播放列表（list=PL...）的链接。") });
       return;
@@ -1228,6 +1509,26 @@ export class ContentLibraryView extends ItemView {
    * (which empty contentEl) never reload it and the music keeps playing.
    */
   private openYouTubeDock(title: string, url: string): void {
+    if (Platform.isDesktopApp) {
+      const watchUrl = youTubeWatchUrl(url);
+      if (!watchUrl) {
+        new Notice(t("这个 YouTube 链接无法嵌入播放。"));
+        return;
+      }
+      this.stopMusicQueue();
+      const webview = createYouTubeWebview({
+        url: watchUrl,
+        autoplay: true,
+        mode: "loop",
+        onLoginNeeded: () => this.notifyYouTubeLoginNeeded(),
+        onRequestLogin: () => this.openYouTubeLogin(),
+      });
+      this.openPlayerDock(title, "", url, null, false, webview, {
+        onLogin: () => this.openYouTubeLogin(),
+        onReload: () => this.openYouTubeDock(title, url),
+      });
+      return;
+    }
     const src = youTubeEmbedUrl(url);
     if (!src) {
       new Notice(t("这个 YouTube 链接无法嵌入播放。"));
@@ -1237,12 +1538,98 @@ export class ContentLibraryView extends ItemView {
     this.openPlayerDock(title, src, url, null);
   }
 
-  /** Whole-collection loop: NetEase playlists and podcasts expand into their tracks. */
+  /** Opens the YouTube auth dialog (browser cookie import + isolated login window), then reloads any active YouTube dock. */
+  private openYouTubeLogin(onDone?: () => void): void {
+    if (this.youTubeLoginOpen) return;
+    this.youTubeLoginOpen = true;
+    const finish = (reloaded: boolean) => {
+      this.youTubeLoginOpen = false;
+      if (!reloaded) return;
+      this.youTubeLoginNoticeShown = false;
+      this.dockLoginButton?.removeClass("is-attention");
+      if (onDone) onDone();
+      else this.dockReload?.();
+    };
+    new YouTubeLoginModal(
+      this.app,
+      () => finish(true),
+      () => finish(false),
+      () => {
+        // Fallback: direct login window on our isolated partition (away from Obsidian's defaultSession UA hook).
+        const yt = youTubeSession();
+        openSiteLogin(
+          this.app,
+          t("登录 YouTube"),
+          YOUTUBE_LOGIN_URL,
+          isYouTubeLoggedInUrl,
+          () => finish(true),
+          {
+            userAgent: cleanChromeUserAgent(),
+            partition: yt?.partition,
+            description: t("登录后点“完成”，播放器会重新加载，之后就可以正常播放 YouTube。登录只保存在这台电脑的 Obsidian 里。"),
+          },
+        );
+      },
+    ).open();
+  }
+
+  /** Opens Douyin (/user/self auto-opens QR login) or Xiaohongshu login window in Obsidian's shared session. */
+  private openShortVideoLogin(platform: "douyin" | "xiaohongshu", onDone: () => void): void {
+    const isDouyin = platform === "douyin";
+    const heading = isDouyin ? t("登录抖音") : t("登录小红书");
+    const loginUrl = isDouyin ? "https://www.douyin.com/user/self" : "https://www.xiaohongshu.com/explore";
+    const description = isDouyin
+      ? t("扫码登录抖音后点“完成”，播放器会自动刷新。登录只保存在这台电脑的 Obsidian 里。")
+      : t("扫码登录小红书后点“完成”，播放器会自动刷新。登录只保存在这台电脑的 Obsidian 里。");
+    new Notice(
+      isDouyin
+        ? t("请在弹出的窗口里登录抖音，登录完成后直接关闭窗口即可自动刷新播放器。")
+        : t("请在弹出的窗口里登录小红书，登录完成后直接关闭窗口即可自动刷新播放器。"),
+      6000,
+    );
+    openSiteLogin(this.app, heading, loginUrl, () => false, onDone, { description });
+  }
+
+  /** Highlights the dock's login button when YouTube asks to sign in (e.g. bot check on a shared IP). */
+  private notifyYouTubeLoginNeeded(): void {
+    this.dockLoginButton?.addClass("is-attention");
+    if (this.youTubeLoginNoticeShown) return;
+    this.youTubeLoginNoticeShown = true;
+    new Notice(t("YouTube 要求登录验证，请点播放器顶部的登录按钮或“登录 YouTube”登录一次即可恢复播放。"), 7000);
+  }
+
+  /** Plays a local audio file inside the compact floating player dock (loops when played solo). */
+  private openLocalAudioDock(title: string, audioPath: string, origin?: TFile): void {
+    const mediaUrl = this.resolveVaultMedia(audioPath, origin);
+    if (!mediaUrl) {
+      new Notice(t("找不到这个本地音频文件：{path}", { path: audioPath }), 6000);
+      return;
+    }
+    this.stopMusicQueue();
+    const audioEl = document.createElement("audio");
+    audioEl.src = mediaUrl;
+    audioEl.controls = true;
+    audioEl.autoplay = true;
+    audioEl.loop = true;
+    audioEl.preload = "auto";
+    this.openPlayerDock(title, "", "", 64, false, null, {
+      media: audioEl,
+      externalLabel: t("系统打开 ↗"),
+      onExternal: () => this.openLocalVaultFile(audioPath),
+    });
+    void audioEl.play().catch(() => undefined);
+  }
+
+  /** Whole-collection loop: NetEase playlists and podcasts expand into their tracks; local audio plays natively. */
   private async startCollectionQueue(items: ContentItem[]): Promise<void> {
-    const entries: Array<{ title: string; url: string; duration?: number }> = [];
+    const entries: Array<{ title: string; url: string; duration?: number; audioPath?: string; file?: TFile }> = [];
     let skipped = 0;
     for (const item of items) {
       const url = item.playlistUrl;
+      if (!url && item.audioPath) {
+        entries.push({ title: item.title, url: "", audioPath: item.audioPath, file: item.file });
+        continue;
+      }
       if (isQqMusicUrl(url)) { skipped += 1; continue; }
       if (isYouTubeUrl(url)) { entries.push({ title: item.title, url }); continue; }
       const single = netEaseEmbed(url);
@@ -1257,10 +1644,10 @@ export class ContentLibraryView extends ItemView {
     this.startMusicQueue(entries, 0, false);
   }
 
-  private startMusicQueue(entries: Array<{ title: string; url: string; duration?: number }>, startAt = 0, warn = true): void {
-    const playable = entries.filter((entry) => Boolean(this.queueEmbed(entry.url)));
+  private startMusicQueue(entries: Array<{ title: string; url: string; duration?: number; audioPath?: string; file?: TFile }>, startAt = 0, warn = true): void {
+    const playable = entries.filter((entry) => Boolean(entry.audioPath || this.queueEmbed(entry.url)));
     if (!playable.length) {
-      new Notice(t("收藏里没有能在这里播放的内容（目前支持网易云和 YouTube）。"));
+      new Notice(t("收藏里没有能在这里播放的内容（支持网易云、YouTube 和本地音频）。"));
       return;
     }
     if (warn && playable.length < entries.length) new Notice(t("已跳过 {count} 个不能在这里播放的收藏（如 QQ 音乐）。", { count: entries.length - playable.length }));
@@ -1270,14 +1657,18 @@ export class ContentLibraryView extends ItemView {
     this.playQueueAt(index >= 0 ? index : 0);
   }
 
-  private queueEmbed(url: string): { src: string; height: number | null; songId: string; selfAdvances: boolean } | null {
+  private queueEmbed(url: string): { src: string; height: number | null; songId: string; selfAdvances: boolean; useWebview: boolean } | null {
     if (isYouTubeUrl(url)) {
+      if (Platform.isDesktopApp) {
+        const src = youTubeWatchUrl(url, { keepList: false });
+        return src ? { src, height: null, songId: "", selfAdvances: true, useWebview: true } : null;
+      }
       const src = youTubeEmbedUrl(url, true, { loop: false, api: true });
-      return src ? { src, height: null, songId: "", selfAdvances: true } : null;
+      return src ? { src, height: null, songId: "", selfAdvances: true, useWebview: false } : null;
     }
     if (isQqMusicUrl(url)) return null;
     const embed = netEaseEmbed(url);
-    return embed ? { src: embed.src, height: embed.height, songId: embed.songId, selfAdvances: false } : null;
+    return embed ? { src: embed.src, height: embed.height, songId: embed.songId, selfAdvances: false, useWebview: false } : null;
   }
 
   private playQueueAt(index: number): void {
@@ -1285,10 +1676,52 @@ export class ContentLibraryView extends ItemView {
     const total = this.musicQueue.length;
     this.musicQueueIndex = ((index % total) + total) % total;
     const entry = this.musicQueue[this.musicQueueIndex];
-    const embed = this.queueEmbed(entry.url);
-    if (!embed) return;
     this.clearMusicQueueTimer();
     const token = ++this.musicQueueToken;
+    if (entry.audioPath) {
+      const mediaUrl = this.resolveVaultMedia(entry.audioPath, entry.file);
+      if (!mediaUrl) {
+        this.advanceMusicQueue(token);
+        return;
+      }
+      const audioEl = document.createElement("audio");
+      audioEl.src = mediaUrl;
+      audioEl.controls = true;
+      audioEl.autoplay = true;
+      audioEl.preload = "auto";
+      audioEl.addEventListener("ended", () => {
+        window.setTimeout(() => this.advanceMusicQueue(token), 400);
+      });
+      this.openPlayerDock(entry.title, "", "", 64, true, null, {
+        media: audioEl,
+        externalLabel: t("系统打开 ↗"),
+        onExternal: () => this.openLocalVaultFile(entry.audioPath!),
+      });
+      void audioEl.play().catch(() => undefined);
+      return;
+    }
+    const embed = this.queueEmbed(entry.url);
+    if (!embed) return;
+    if (embed.useWebview) {
+      let ended = false;
+      const webview = createYouTubeWebview({
+        url: embed.src,
+        autoplay: true,
+        mode: "queue",
+        onEnded: () => {
+          if (ended) return;
+          ended = true;
+          window.setTimeout(() => this.advanceMusicQueue(token), 600);
+        },
+        onLoginNeeded: () => this.notifyYouTubeLoginNeeded(),
+        onRequestLogin: () => this.openYouTubeLogin(),
+      });
+      this.openPlayerDock(entry.title, "", entry.url, embed.height, true, webview, {
+        onLogin: () => this.openYouTubeLogin(),
+        onReload: () => { if (this.musicQueue.length) this.playQueueAt(this.musicQueueIndex); },
+      });
+      return;
+    }
     this.openPlayerDock(entry.title, embed.src, entry.url, embed.height, true);
     // NetEase's embed has no "ended" signal, so songs and podcast episodes move on after their length.
     const schedule = (duration: number) => {
@@ -1339,14 +1772,24 @@ export class ContentLibraryView extends ItemView {
     new ConfirmDeleteModal(this.app, item.title, async () => {
       await this.plugin.deleteMusicPlaylistNote(item.file, item.playlistUrl);
       if (this.musicDetailItemPath === item.file.path) this.musicDetailItemPath = null;
-      this.musicQueue = this.musicQueue.filter((entry) => entry.url !== item.playlistUrl);
+      this.musicQueue = this.musicQueue.filter((entry) => (
+        entry.audioPath ? entry.audioPath !== item.audioPath : entry.url !== item.playlistUrl
+      ));
       new Notice(t("已删除：{name}（可在废纸篓恢复）", { name: item.title }));
       await this.refresh();
     }).open();
   }
 
-  /** Floating player shared by YouTube and NetEase. frameHeight null = 16:9 video. */
-  private openPlayerDock(title: string, src: string, externalUrl: string | (() => string), frameHeight: number | null, queued = false, webview: BiliWebview | null = null): void {
+  /** Floating player shared by YouTube, NetEase, B站, 夸克网盘 and uploaded local media. frameHeight null = 16:9 video. */
+  private openPlayerDock(
+    title: string,
+    src: string,
+    externalUrl: string | (() => string),
+    frameHeight: number | null,
+    queued = false,
+    webview: BiliWebview | null = null,
+    dockOptions: { onLogin?: () => void; loginLabel?: string; onReload?: () => void; media?: HTMLMediaElement | null; externalLabel?: string; onExternal?: () => void } = {},
+  ): void {
     this.closeYouTubeDock();
     this.containerEl.addClass("cld-has-yt-dock");
     const dock = this.containerEl.createDiv({ cls: "cld-yt-dock" });
@@ -1364,21 +1807,41 @@ export class ContentLibraryView extends ItemView {
     }
     const size = bar.createEl("button", { cls: "cld-icon-button", attr: { type: "button" } });
     const minimize = bar.createEl("button", { cls: "cld-icon-button", attr: { type: "button" } });
-    const open = bar.createEl("button", { cls: "cld-icon-button", attr: { type: "button", "aria-label": t("浏览器打开 ↗") } });
+    let loginBtn: HTMLButtonElement | null = null;
+    if (dockOptions.onLogin) {
+      const loginLabel = dockOptions.loginLabel || t("登录 YouTube");
+      loginBtn = bar.createEl("button", { cls: "cld-icon-button cld-yt-dock-login", attr: { type: "button", "aria-label": loginLabel, title: loginLabel } });
+      setIcon(loginBtn, "log-in");
+      loginBtn.addEventListener("click", () => dockOptions.onLogin?.());
+    }
+    const open = bar.createEl("button", { cls: "cld-icon-button", attr: { type: "button", "aria-label": dockOptions.externalLabel || t("浏览器打开 ↗") } });
     setIcon(open, "external-link");
-    open.addEventListener("click", () => void openExternalUrl(typeof externalUrl === "function" ? externalUrl() : externalUrl));
+    open.addEventListener("click", () => {
+      if (dockOptions.onExternal) dockOptions.onExternal();
+      else void openExternalUrl(typeof externalUrl === "function" ? externalUrl() : externalUrl);
+    });
     const close = bar.createEl("button", { cls: "cld-icon-button", attr: { type: "button", "aria-label": t("关闭播放器") } });
     setIcon(close, "x");
     close.addEventListener("click", () => {
       this.stopMusicQueue();
       this.closeYouTubeDock();
     });
-    if (webview) {
-      // A full web page (B站's own player) instead of an embed iframe.
+    const media = dockOptions.media ?? null;
+    if (media) {
+      if (media instanceof HTMLAudioElement) {
+        const wrap = dock.createDiv({ cls: "cld-yt-dock-frame cld-dock-audio-wrap" });
+        media.addClass("cld-dock-audio");
+        wrap.appendChild(media);
+      } else {
+        media.addClass("cld-yt-dock-frame", "cld-dock-video");
+        dock.appendChild(media);
+      }
+    } else if (webview) {
+      // A full web page (YouTube / B站 / 夸克网盘) instead of an embed iframe.
       webview.addClass("cld-yt-dock-frame");
       dock.appendChild(webview);
     }
-    const frame = webview ? null : dock.createEl("iframe", {
+    const frame = (media || webview) ? null : dock.createEl("iframe", {
       cls: "cld-yt-dock-frame",
       attr: {
         src,
@@ -1391,6 +1854,9 @@ export class ContentLibraryView extends ItemView {
     frame?.setAttribute("frameborder", "0");
     this.dockFrame = frame;
     this.dockWebview = webview;
+    this.dockMedia = media;
+    this.dockReload = dockOptions.onReload ?? null;
+    this.dockLoginButton = loginBtn;
     if (queued && !frameHeight && frame) {
       // Ask the YouTube player to report state changes back to us.
       frame.addEventListener("load", () => {
@@ -1470,8 +1936,16 @@ export class ContentLibraryView extends ItemView {
   }
 
   private closeYouTubeDock(): void {
+    if (this.dockMedia) {
+      this.dockMedia.pause();
+      this.dockMedia.removeAttribute("src");
+      this.dockMedia.load();
+      this.dockMedia = null;
+    }
     this.dockFrame = null;
     this.dockWebview = null;
+    this.dockReload = null;
+    this.dockLoginButton = null;
     this.videoDock = null;
     this.youTubeDock?.remove();
     this.youTubeDock = null;
@@ -1755,7 +2229,7 @@ export class ContentLibraryView extends ItemView {
   /** "B站 · 32:10" on a video card. */
   private videoCardLabel(item: ContentItem): string {
     const frontmatter = (this.app.metadataCache.getFileCache(item.file)?.frontmatter ?? {}) as Record<string, unknown>;
-    const platform = frontmatter.platform === "youtube" || frontmatter.platform === "bilibili" || frontmatter.platform === "quark" ? t(VIDEO_PLATFORM_LABELS[frontmatter.platform]) : t("视频");
+    const platform = (frontmatter.platform === "youtube" || frontmatter.platform === "bilibili" || frontmatter.platform === "quark" || frontmatter.platform === "douyin" || frontmatter.platform === "xiaohongshu" || frontmatter.platform === "local") ? t(VIDEO_PLATFORM_LABELS[frontmatter.platform]) : t("视频");
     const duration = typeof frontmatter.duration === "string" ? frontmatter.duration : "";
     return duration ? `${platform} · ${duration}` : platform;
   }
@@ -1897,10 +2371,15 @@ export class ContentLibraryView extends ItemView {
     const back = toolbar.createEl("button", { cls: "cld-text-button", attr: { type: "button" } });
     const backIcon = back.createSpan();
     setIcon(backIcon, "arrow-left");
-    back.createSpan({ text: this.articleReturnItem ? t("返回播客列表") : t("返回") });
+    const chapterIndex = bookIndexForChapter(this.app, item.file);
+    back.createSpan({ text: this.articleReturnItem ? t("返回播客列表") : chapterIndex ? t("返回目录") : t("返回") });
     back.addEventListener("click", () => {
       if (this.articleReturnItem) {
         this.returnToPodcastList();
+        return;
+      }
+      if (chapterIndex) {
+        this.openReadingItem(this.plugin.indexer.itemForFile(chapterIndex, item.source));
         return;
       }
       this.detailOpen = false;
@@ -1910,7 +2389,8 @@ export class ContentLibraryView extends ItemView {
     const toolbarEnd = toolbar.createDiv({ cls: "cld-detail-toolbar-end" });
     toolbarEnd.createSpan({ cls: "cld-kind-badge", text: this.plugin.indexer.kindLabel(item.kind) });
     this.aiToggleButton(toolbarEnd);
-    if (item.kind === "podcast" || item.file.extension !== "md") await this.renderPodcastDetail(detail, item);
+    if (["epub", "txt"].includes(item.file.extension.toLowerCase())) this.renderBookPending(detail, item);
+    else if (item.kind === "podcast" || item.file.extension !== "md") await this.renderPodcastDetail(detail, item);
     else await this.renderReadingDetail(detail, item);
   }
 
@@ -1953,7 +2433,19 @@ export class ContentLibraryView extends ItemView {
       const originalArticle = headerActions.createEl("button", { cls: "cld-text-button", text: t("阅读原文章"), attr: { type: "button" } });
       originalArticle.addEventListener("click", () => this.openArticlePath(originalPath));
     }
-    if (item.kind === "book") {
+    const bookIndex = isBookIndex(this.app, item.file);
+    const bookChapter = bookIndexForChapter(this.app, item.file) !== null;
+    if (bookIndex) {
+      const chapters = bookChapters(this.app, item.file);
+      const lastRead = chapters
+        .filter((chapter) => this.plugin.viewedAt(chapter) > 0)
+        .sort((a, b) => this.plugin.viewedAt(b) - this.plugin.viewedAt(a))[0];
+      const target = lastRead ?? chapters[0];
+      if (target) {
+        const read = headerActions.createEl("button", { cls: "cld-primary-button cld-book-read-button", text: lastRead ? t("继续阅读") : t("开始阅读"), attr: { type: "button" } });
+        read.addEventListener("click", () => this.openReadingItem(this.plugin.indexer.itemForFile(target, item.source)));
+      }
+    } else if (item.kind === "book" && !bookChapter) {
       const weave = headerActions.createEl("button", { cls: "cld-text-button", text: t("打开 Weave 阅读器"), attr: { type: "button" } });
       weave.addEventListener("click", () => this.executeCommand("weave-epub-reader:open-active-epub-reader"));
     }
@@ -1972,6 +2464,7 @@ export class ContentLibraryView extends ItemView {
     if (!this.articleReturnItem) this.renderReadingNavigation(headerActions, item);
     const article = grid.createEl("article", { cls: "cld-reading-page markdown-rendered" });
     await MarkdownRenderer.render(this.app, content, article, item.file.path, this);
+    if (bookIndex || bookChapter) this.linkBookNotes(article, item);
     if (item.kind === "podlink" && audioUrl && !continuingPodcast) this.linkShowNoteTimestamps(article);
     if (item.kind === "video") this.linkShowNoteTimestamps(article, (seconds) => this.playVideoInDock(item, seconds));
     await this.applyAnnotationHighlights(article, item);
@@ -2129,7 +2622,96 @@ export class ContentLibraryView extends ItemView {
     });
   }
 
+  /** Links inside an imported book (the table of contents) open in the dashboard reader. */
+  private linkBookNotes(article: HTMLElement, item: ContentItem): void {
+    const resolve = (link: Element): TFile | null => {
+      const href = (link.getAttribute("data-href") ?? link.getAttribute("href") ?? "").split("#")[0];
+      const file = href ? this.app.metadataCache.getFirstLinkpathDest(href, item.file.path) : null;
+      return file instanceof TFile && file.extension === "md" ? file : null;
+    };
+    for (const link of Array.from(article.querySelectorAll("a.internal-link"))) {
+      const file = resolve(link);
+      if (file && this.plugin.contentProgress(file)?.state === "complete") link.addClass("cld-chapter-done");
+    }
+    article.addEventListener("click", (event) => {
+      const link = event.target instanceof Element ? event.target.closest("a.internal-link") : null;
+      const file = link ? resolve(link) : null;
+      if (!file) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.openReadingItem(this.plugin.indexer.itemForFile(file, item.source));
+    }, true);
+  }
+
+  /** An .epub / .txt sitting in the shelf folder: offer to turn it into readable chapters. */
+  private renderBookPending(parent: HTMLElement, item: ContentItem): void {
+    const box = parent.createDiv({ cls: "cld-epub-pending" });
+    box.createEl("h1", { text: item.title });
+    box.createEl("p", { text: t("这本书还没有转换成可阅读的章节。转换后会在书架里生成一个同名文件夹，原文件不会被改动。") });
+    const convert = box.createEl("button", { cls: "cld-primary-button", text: t("转换并开始阅读"), attr: { type: "button" } });
+    convert.addEventListener("click", async () => {
+      convert.disabled = true;
+      const folder = item.file.parent?.path && item.file.parent.path !== "/" ? item.file.parent.path : item.source.folder;
+      const done = await this.runBookImport(item.source, await this.app.vault.readBinary(item.file), item.file.extension, item.file.basename, folder, item.file.path);
+      if (!done) convert.disabled = false;
+    });
+  }
+
+  private pickBooks(source: ContentSource): void {
+    const input = this.contentEl.ownerDocument.createElement("input");
+    input.type = "file";
+    input.accept = ".epub,.txt,application/epub+zip,text/plain";
+    input.multiple = true;
+    input.addEventListener("change", async () => {
+      for (const file of Array.from(input.files ?? [])) {
+        const extension = file.name.match(/\.([^.]+)$/)?.[1]?.toLowerCase() ?? "";
+        if (extension !== "epub" && extension !== "txt") {
+          new Notice(t("暂时只支持 EPUB 和 TXT：{name}", { name: file.name }));
+          continue;
+        }
+        await this.runBookImport(source, await file.arrayBuffer(), extension, file.name.replace(/\.[^.]+$/, ""), source.folder);
+      }
+    }, { once: true });
+    input.click();
+  }
+
+  private async runBookImport(source: ContentSource, data: ArrayBuffer, extension: string, name: string, folder: string, vaultPath = ""): Promise<boolean> {
+    const progress = new Notice(t("正在导入《{title}》…", { title: name }), 0);
+    try {
+      const result = await importBook(this.app, data, extension, folder, name, vaultPath, {
+        contents: t("目录"),
+        section: (index) => t("第 {n} 节", { n: index }),
+        opening: t("开篇"),
+      });
+      new Notice(t("已导入《{title}》，共 {count} 章", { title: result.title, count: result.chapters }));
+      this.openReadingItem(this.plugin.indexer.itemForFile(result.index, source));
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === "DRM") new Notice(t("这本书有 DRM 加密，无法导入。"));
+      else if (/not a zip|not an EPUB|empty EPUB/.test(message)) new Notice(t("这不是有效的 EPUB 文件。"));
+      else if (/empty TXT/.test(message)) new Notice(t("这个 TXT 文件是空的。"));
+      else new Notice(t("导入失败：{message}", { message }));
+      return false;
+    } finally {
+      progress.hide();
+    }
+  }
+
   private renderReadingNavigation(parent: HTMLElement, item: ContentItem): void {
+    const bookIndex = bookIndexForChapter(this.app, item.file);
+    if (bookIndex) {
+      const chapters = bookChapters(this.app, bookIndex);
+      const at = chapters.findIndex((chapter) => chapter.path === item.file.path);
+      if (at < 0) return;
+      const previous = parent.createEl("button", { cls: "cld-text-button", text: t("← 上一章"), attr: { type: "button" } });
+      const next = parent.createEl("button", { cls: "cld-text-button", text: t("下一章 →"), attr: { type: "button" } });
+      previous.disabled = at === 0;
+      next.disabled = at === chapters.length - 1;
+      previous.addEventListener("click", () => this.openReadingItem(this.plugin.indexer.itemForFile(chapters[at - 1], item.source)));
+      next.addEventListener("click", () => this.openReadingItem(this.plugin.indexer.itemForFile(chapters[at + 1], item.source)));
+      return;
+    }
     const queue = this.plugin.indexer
       .list(item.source, 240)
       .filter((entry) => entry.file.extension === "md" && entry.kind !== "podcast")
@@ -3246,6 +3828,10 @@ function isWatching(item: ContentItem): boolean {
   return item.kind === "video";
 }
 
+function isSupportedMusicUrl(url: string): boolean {
+  return /^https?:\/\/(?:www\.)?(?:music\.163\.com|y\.qq\.com|i\.y\.qq\.com|c6\.y\.qq\.com)\//i.test(url) || isYouTubeUrl(url);
+}
+
 function isQqMusicUrl(url: string): boolean {
   return /(?:^|\/)(?:y\.qq\.com|i\.y\.qq\.com|c6\.y\.qq\.com)\//i.test(url);
 }
@@ -3446,6 +4032,7 @@ class PodcastLinkModal extends Modal {
 type BiliWebview = HTMLElement & {
   executeJavaScript(code: string): Promise<unknown>;
   insertCSS(css: string): Promise<string>;
+  reload?(): void;
 };
 
 function biliPageUrl(bvid: string, part: number, start: number): string {
@@ -3487,14 +4074,32 @@ const KEEP_INSIDE_SCRIPT = `(() => {
   }, true);
 })()`;
 
-/** Seeks the page's <video> (waiting up to ~15 s for it to appear) and plays. */
+/** Seeks the page's active <video> (waiting up to ~15 s for it to appear) and plays. */
 function webSeekScript(seconds: number): string {
+  const sec = Math.floor(seconds);
   return `(() => {
     let tries = 0;
+    const pickVideo = () => {
+      const videos = Array.from(document.querySelectorAll("video"));
+      if (!videos.length) return null;
+      return videos.slice().sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const scoreA = (a.readyState >= 1 ? 1e9 : 0) + ra.width * ra.height;
+        const scoreB = (b.readyState >= 1 ? 1e9 : 0) + rb.width * rb.height;
+        return scoreB - scoreA;
+      })[0];
+    };
     const go = () => {
-      const v = document.querySelector("video");
-      if (v && v.readyState >= 1) { v.currentTime = ${Math.floor(seconds)}; v.play(); return; }
-      if (v && !v.dataset.cldSeek) { v.dataset.cldSeek = "1"; v.addEventListener("loadedmetadata", () => { v.currentTime = ${Math.floor(seconds)}; v.play(); }, { once: true }); }
+      const p = document.getElementById("movie_player");
+      if (p && typeof p.seekTo === "function") {
+        p.seekTo(${sec}, true);
+        if (typeof p.playVideo === "function") p.playVideo();
+        return;
+      }
+      const v = pickVideo();
+      if (v && v.readyState >= 1) { v.currentTime = ${sec}; v.play(); return; }
+      if (v && !v.dataset.cldSeek) { v.dataset.cldSeek = "1"; v.addEventListener("loadedmetadata", () => { v.currentTime = ${sec}; v.play(); }, { once: true }); }
       if (++tries < 60) setTimeout(go, 250);
     };
     go();
@@ -3614,17 +4219,515 @@ function createBiliWebview(bvid: string, part: number, start: number, autoplay: 
 }
 
 /**
+ * Focuses only the video player on 抖音 / 小红书 pages once a real <video> stream is active.
+ * If a login or captcha gate is blocking playback, leaves the page visible so the user can interact.
+ */
+function shortVideoControlScript(platform: "douyin" | "xiaohongshu", pauseOnce: boolean): string {
+  return `(() => {
+    if (window.__cldSvInit) return;
+    window.__cldSvInit = true;
+    const platform = ${JSON.stringify(platform)};
+    const pauseOnce = ${JSON.stringify(pauseOnce)};
+
+    const style = document.createElement("style");
+    style.textContent =
+      "html.cld-sv-focused, html.cld-sv-focused body { overflow: hidden !important; background: #000 !important; }" +
+      ".cld-sv-ancestor { transform: none !important; contain: none !important; filter: none !important; overflow: visible !important; }" +
+      ".cld-sv-player { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; " +
+      "max-width: none !important; max-height: none !important; margin: 0 !important; padding: 0 !important; border-radius: 0 !important; " +
+      "z-index: 2147483000 !important; background: #000 !important; }" +
+      ".cld-sv-player video { width: 100% !important; height: 100% !important; object-fit: contain !important; }" +
+      "html.cld-sv-focused.cld-sv-douyin header, html.cld-sv-focused.cld-sv-douyin #douyin-header, " +
+      "html.cld-sv-focused.cld-sv-douyin #douyin-navigation, html.cld-sv-focused.cld-sv-douyin [data-e2e='douyin-header'] { display: none !important; }";
+    (document.head || document.documentElement).appendChild(style);
+
+    const hasBlocker = () => {
+      const captchaSel = "#captcha_container, .captcha_verify_container, [id*='captcha'], [class*='captcha-verify']";
+      const isVisibleBox = (el) => {
+        const st = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) > 0.05 && rect.width > 160 && rect.height > 160;
+      };
+      if (Array.from(document.querySelectorAll(captchaSel)).some(isVisibleBox)) return true;
+      const modalSel = "#login-pannel, [id*='login-pannel'], .reds-modal, [role='dialog']";
+      return Array.from(document.querySelectorAll(modalSel)).some((el) => (
+        isVisibleBox(el) && /扫码登录|验证码|安全验证|登录后即可|手机登录/.test(el.innerText || "")
+      ));
+    };
+
+    // Clicking an in-page "登录" button opens our full-size login window instead of getting trapped inside the small dock.
+    document.addEventListener("click", (event) => {
+      const target = event.target && event.target.closest ? event.target.closest("a, button, [role='button']") : null;
+      if (!target) return;
+      const label = (target.textContent || "").trim();
+      const href = target.getAttribute("href") || "";
+      if (/^(?:立即)?登录(?:\/注册)?$/.test(label) || /passport\.|\/login/i.test(href)) {
+        event.preventDefault();
+        event.stopPropagation();
+        console.log("__cld_sv_open_login");
+      }
+    }, true);
+
+    const pickVideo = () => {
+      const videos = Array.from(document.querySelectorAll("video")).filter((v) => {
+        const r = v.getBoundingClientRect();
+        return (v.readyState >= 1 || v.videoWidth > 0 || v.currentSrc) && r.width > 80 && r.height > 80;
+      });
+      if (!videos.length) return null;
+      return videos.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const scoreA = (!a.paused ? 1e9 : 0) + (a.readyState >= 2 ? 1e8 : 0) + ra.width * ra.height;
+        const scoreB = (!b.paused ? 1e9 : 0) + (b.readyState >= 2 ? 1e8 : 0) + rb.width * rb.height;
+        return scoreB - scoreA;
+      })[0];
+    };
+
+    const pickShell = (video) => {
+      if (platform === "douyin") {
+        const xg = video.closest(".xgplayer");
+        if (xg) return xg;
+      }
+      const box = video.getBoundingClientRect();
+      let el = video;
+      while (el.parentElement && el.parentElement !== document.body) {
+        const r = el.parentElement.getBoundingClientRect();
+        if (r.width > box.width * 1.25 || r.height > box.height * 1.4) break;
+        el = el.parentElement;
+      }
+      return el;
+    };
+
+    let currentShell = null;
+    let ancestors = [];
+    let reportedAspect = false;
+    let reportedTitle = false;
+    let pausedOnce = !pauseOnce;
+
+    const cleanPageTitle = () => {
+      const raw = (document.title || "").trim();
+      const cleaned = platform === "douyin"
+        ? raw.replace(/\\s*[-–|｜_]\\s*抖音.*$/, "").trim()
+        : raw.replace(/\\s*[-–|｜_]\\s*小红书.*$/, "").trim();
+      if (!cleaned || cleaned.length < 2) return "";
+      if (/^(抖音|小红书|记录美好生活|你的生活兴趣社区|登录|验证)/.test(cleaned)) return "";
+      return cleaned.slice(0, 120);
+    };
+
+    const clearAncestors = () => {
+      for (const node of ancestors) node.classList.remove("cld-sv-ancestor");
+      ancestors = [];
+    };
+
+    const unfocus = () => {
+      if (currentShell) currentShell.classList.remove("cld-sv-player");
+      currentShell = null;
+      clearAncestors();
+      document.documentElement.classList.remove("cld-sv-focused", "cld-sv-douyin");
+    };
+
+    const sync = () => {
+      const video = pickVideo();
+      if (!video || hasBlocker()) {
+        unfocus();
+        return;
+      }
+      if (!pausedOnce && !video.paused) {
+        video.pause();
+        pausedOnce = true;
+      }
+      if (!reportedAspect && video.videoWidth > 0 && video.videoHeight > 0) {
+        reportedAspect = true;
+        console.log("__cld_sv_aspect:" + (video.videoWidth / video.videoHeight).toFixed(4));
+      }
+      if (!reportedTitle) {
+        const t = cleanPageTitle();
+        if (t) {
+          reportedTitle = true;
+          console.log("__cld_sv_title:" + t);
+        }
+      }
+      if (video.readyState >= 2 || video.videoWidth > 0) {
+        const shell = pickShell(video);
+        if (shell && shell !== currentShell) {
+          if (currentShell) currentShell.classList.remove("cld-sv-player");
+          clearAncestors();
+          let p = shell.parentElement;
+          while (p && p !== document.documentElement) {
+            p.classList.add("cld-sv-ancestor");
+            ancestors.push(p);
+            p = p.parentElement;
+          }
+          shell.classList.add("cld-sv-player");
+          currentShell = shell;
+          document.documentElement.classList.add("cld-sv-focused");
+          if (platform === "douyin") document.documentElement.classList.add("cld-sv-douyin");
+          setTimeout(() => window.dispatchEvent(new Event("resize")), 80);
+        }
+      }
+    };
+
+    let ticks = 0;
+    const loop = () => {
+      ticks += 1;
+      sync();
+      if (ticks < 45) setTimeout(loop, ticks < 15 ? 350 : 1000);
+    };
+    loop();
+    new MutationObserver(sync).observe(document.documentElement, { childList: true, subtree: true });
+  })()`;
+}
+
+type ShortVideoWebviewOptions = {
+  platform: "douyin" | "xiaohongshu";
+  url: string;
+  autoplay: boolean;
+  onReady?: (view: BiliWebview) => void;
+  onAspect?: (aspect: number) => void;
+  onTitle?: (title: string) => void;
+  onRequestLogin?: () => void;
+};
+
+function createShortVideoWebview(options: ShortVideoWebviewOptions): BiliWebview {
+  const webview = document.createElement("webview") as BiliWebview;
+  webview.setAttribute("src", options.url);
+  let first = true;
+  webview.addEventListener("dom-ready", () => {
+    void webview.executeJavaScript(KEEP_INSIDE_SCRIPT).catch(() => undefined);
+    void webview.executeJavaScript(shortVideoControlScript(options.platform, first && !options.autoplay)).catch(() => undefined);
+    first = false;
+    options.onReady?.(webview);
+  });
+  webview.addEventListener("console-message", (event) => {
+    const message = (event as Event & { message?: string }).message || "";
+    if (message === "__cld_sv_open_login") {
+      options.onRequestLogin?.();
+    } else if (message.startsWith("__cld_sv_aspect:")) {
+      const aspect = Number(message.slice("__cld_sv_aspect:".length));
+      if (Number.isFinite(aspect) && aspect > 0) options.onAspect?.(aspect);
+    } else if (message.startsWith("__cld_sv_title:")) {
+      const title = message.slice("__cld_sv_title:".length).trim();
+      if (title) options.onTitle?.(title);
+    }
+  });
+  return webview;
+}
+
+/**
+ * Standard reduced desktop Chrome UA matching Obsidian's own Chromium major version,
+ * without Obsidian/Electron tokens.
+ */
+function cleanChromeUserAgent(): string {
+  const ua = navigator.userAgent || "";
+  const major = ua.match(/Chrome\/(\d+)/i)?.[1] || "134";
+  if (/Windows/i.test(ua)) {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  }
+  if (/Linux/i.test(ua) && !/Android/i.test(ua)) {
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  }
+  return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+/** Dedicated Electron session for YouTube so Obsidian's defaultSession Google UA hook never interferes. */
+const YT_PARTITION = "persist:cld-youtube";
+
+const YOUTUBE_LOGIN_URL =
+  "https://accounts.google.com/AccountChooser?service=youtube&continue="
+  + encodeURIComponent("https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=https%3A%2F%2Fwww.youtube.com%2F");
+
+function isYouTubeLoggedInUrl(url: string): boolean {
+  return /^https:\/\/(?:www\.|m\.|music\.)?youtube\.com\/(?!signin|account_login)/i.test(url);
+}
+
+/** Only YouTube's player is shown on /watch: pinned full-bleed with page chrome hidden. */
+const YT_PLAYER_CSS = `
+html, body {
+  overflow: hidden !important;
+  background: #000 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+#masthead-container, ytd-masthead, #secondary, #below, #comments, #related,
+tp-yt-app-drawer, #guide, ytd-mini-guide-renderer, ytd-merch-shelf-renderer,
+#chat, ytd-live-chat-frame {
+  display: none !important;
+}
+ytd-app, #page-manager, ytd-watch-flexy, #columns, #primary, #primary-inner,
+#player, #player-container-outer, #player-container-inner, #player-container,
+#full-bleed-container, #player-full-bleed-container, ytd-player, #container.ytd-player {
+  margin: 0 !important;
+  padding: 0 !important;
+  min-width: 0 !important;
+  transform: none !important;
+  contain: none !important;
+  filter: none !important;
+}
+#movie_player {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  z-index: 2147483000 !important;
+  background: #000 !important;
+}
+#movie_player .html5-video-container {
+  width: 100% !important;
+  height: 100% !important;
+}
+#movie_player video.html5-main-video {
+  width: 100% !important;
+  height: 100% !important;
+  left: 0 !important;
+  top: 0 !important;
+  object-fit: contain !important;
+}
+#movie_player .ytp-miniplayer-button, #movie_player .ytp-size-button {
+  display: none !important;
+}
+html.cld-yt-has-error #error-screen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  margin: 0 !important;
+  z-index: 2147483001 !important;
+  background: #0f0f0f !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 12px !important;
+  box-sizing: border-box !important;
+  overflow: auto !important;
+}
+`;
+
+function youTubeControlScript(mode: "loop" | "queue" | "video", pauseOnce: boolean, autoplay: boolean): string {
+  return `(() => {
+    const mode = ${JSON.stringify(mode)};
+    const pauseOnce = ${JSON.stringify(pauseOnce)};
+    const autoplay = ${JSON.stringify(autoplay)};
+    const css = ${JSON.stringify(YT_PLAYER_CSS)};
+
+    const onWatch = () => /^\\/watch$/i.test(location.pathname);
+    const ensureStyle = () => {
+      const existing = document.getElementById("cld-yt-style");
+      if (onWatch()) {
+        if (!existing) {
+          const style = document.createElement("style");
+          style.id = "cld-yt-style";
+          style.textContent = css;
+          (document.head || document.documentElement).appendChild(style);
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    };
+    ensureStyle();
+
+    if (window.__cldYtInit) return;
+    window.__cldYtInit = true;
+
+    const syncSize = () => {
+      ensureStyle();
+      window.dispatchEvent(new Event("resize"));
+      const p = document.getElementById("movie_player");
+      if (p && typeof p.setSize === "function") {
+        try { p.setSize(); } catch {}
+      }
+    };
+    let resizeTimer = 0;
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(syncSize, 80);
+      }).observe(document.documentElement);
+    }
+    setTimeout(syncSize, 350);
+    setTimeout(syncSize, 1200);
+    document.addEventListener("yt-navigate-finish", () => setTimeout(syncSize, 200));
+
+    // Clicking "Sign in" inside YouTube's error screen opens our full-size login window.
+    document.addEventListener("click", (event) => {
+      const target = event.target && event.target.closest ? event.target.closest("a, button") : null;
+      if (!target) return;
+      const href = target.getAttribute("href") || target.href || "";
+      const inError = Boolean(target.closest("#error-screen, .ytp-error, yt-playability-error-supported-renderers"));
+      const looksLikeSignIn = /accounts\\.google\\.com|\\/signin|ServiceLogin/i.test(href)
+        || (inError && /sign\\s*in|登录/i.test(target.textContent || ""));
+      if (looksLikeSignIn) {
+        event.preventDefault();
+        event.stopPropagation();
+        console.log("__cld_yt_open_login");
+      }
+    }, true);
+
+    const isAd = () => {
+      const p = document.getElementById("movie_player");
+      return Boolean(p && (p.classList.contains("ad-showing") || p.classList.contains("ad-interrupting")));
+    };
+    const hasPlaylist = () => /[?&]list=/.test(location.search);
+
+    let pausedOnce = !pauseOnce;
+    let startedOnce = !autoplay;
+    let reportedLogin = false;
+    let reportedEnded = false;
+    let boundVideo = null;
+
+    const bindVideo = (v) => {
+      if (!v || v === boundVideo) return;
+      boundVideo = v;
+      v.addEventListener("timeupdate", () => {
+        if (v.currentTime < 2) reportedEnded = false;
+        if (mode === "loop" && !hasPlaylist() && !isAd() && !v.paused && Number.isFinite(v.duration) && v.duration > 1 && v.duration - v.currentTime <= 0.35) {
+          v.currentTime = 0;
+          v.play().catch(() => {});
+        }
+      });
+      v.addEventListener("ended", () => {
+        if (isAd()) return;
+        if (mode === "loop" && !hasPlaylist()) {
+          v.currentTime = 0;
+          v.play().catch(() => {});
+          return;
+        }
+        if (mode === "queue" && !reportedEnded && (!Number.isFinite(v.duration) || v.duration <= 0 || v.currentTime >= v.duration - 2)) {
+          reportedEnded = true;
+          console.log("__cld_yt_ended");
+        }
+      });
+    };
+
+    let checks = 0;
+    const tick = () => {
+      checks += 1;
+      ensureStyle();
+      const v = document.querySelector("video.html5-main-video") || document.querySelector("video");
+      if (v) {
+        bindVideo(v);
+        if (!startedOnce && (!v.paused || v.currentTime > 0)) startedOnce = true;
+        if (!pausedOnce && !v.paused) {
+          v.pause();
+          pausedOnce = true;
+        } else if (!startedOnce && v.readyState >= 2 && v.paused && v.currentTime === 0) {
+          startedOnce = true;
+          const p = document.getElementById("movie_player");
+          if (p && typeof p.playVideo === "function") {
+            try { p.playVideo(); } catch {}
+          } else {
+            v.play().catch(() => {});
+          }
+        }
+      }
+      if ((mode === "loop" && !hasPlaylist()) || mode === "queue") {
+        const autoBtn = document.querySelector('.ytp-autonav-toggle-button[aria-checked="true"]');
+        if (autoBtn) autoBtn.click();
+      }
+      const hasStream = Boolean(v && (v.readyState >= 2 || v.currentTime > 0));
+      const errScreen = document.getElementById("error-screen");
+      const screenHidden = Boolean(errScreen && (errScreen.hidden || getComputedStyle(errScreen).display === "none"));
+      const errNode = (!screenHidden && errScreen && errScreen.querySelector("yt-playability-error-supported-renderers, #reason"))
+        || document.querySelector(".ytp-error-content-wrap");
+      const errText = errNode && getComputedStyle(errNode).display !== "none"
+        ? (errNode.innerText || "").trim()
+        : "";
+      if (!hasStream && errText) {
+        document.documentElement.classList.add("cld-yt-has-error");
+        if (!reportedLogin && /sign in to confirm|not a bot|confirm your age|登录以确认|不是机器人|请登录/i.test(errText)) {
+          reportedLogin = true;
+          console.log("__cld_yt_login_needed");
+        }
+      } else if (hasStream) {
+        document.documentElement.classList.remove("cld-yt-has-error");
+      }
+      if (checks < 45) setTimeout(tick, checks < 15 ? 300 : 1000);
+    };
+    tick();
+  })()`;
+}
+
+type YouTubeWebviewOptions = {
+  url: string;
+  autoplay: boolean;
+  mode: "loop" | "queue" | "video";
+  onReady?: () => void;
+  onEnded?: () => void;
+  onLoginNeeded?: () => void;
+  onRequestLogin?: () => void;
+};
+
+function createYouTubeWebview(options: YouTubeWebviewOptions): BiliWebview {
+  const webview = document.createElement("webview") as BiliWebview;
+  const yt = youTubeSession();
+  if (yt?.partition) webview.setAttribute("partition", yt.partition);
+  webview.setAttribute("useragent", cleanChromeUserAgent());
+  webview.setAttribute("src", options.url);
+  let first = true;
+  webview.addEventListener("dom-ready", () => {
+    void webview.executeJavaScript(KEEP_INSIDE_SCRIPT).catch(() => undefined);
+    void webview.executeJavaScript(youTubeControlScript(options.mode, first && !options.autoplay, options.autoplay)).catch(() => undefined);
+    first = false;
+    options.onReady?.();
+  });
+  webview.addEventListener("console-message", (event) => {
+    const message = (event as Event & { message?: string }).message || "";
+    if (message === "__cld_yt_ended") options.onEnded?.();
+    else if (message === "__cld_yt_login_needed") options.onLoginNeeded?.();
+    else if (message === "__cld_yt_open_login") options.onRequestLogin?.();
+  });
+  return webview;
+}
+
+/**
  * Bilibili login inside Obsidian. The page runs in a <webview> on Obsidian's own session, so the
  * login cookie is the one the embedded player sends; it then offers 720P/1080P instead of 360P.
  */
+type ElectronCookie = {
+  url: string;
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: "unspecified" | "no_restriction" | "lax" | "strict";
+  expirationDate?: number;
+};
+type ElectronSession = {
+  setUserAgent?(userAgent: string): void;
+  cookies: {
+    set(details: ElectronCookie): Promise<void>;
+    get(filter: { domain?: string; url?: string }): Promise<Array<{ name: string; value: string; domain?: string; path?: string; secure?: boolean }>>;
+    remove(url: string, name: string): Promise<void>;
+  };
+  flushStorageData?(): void;
+};
 type ElectronWindow = {
-  loadURL(url: string): Promise<void>;
+  loadURL(url: string, options?: { userAgent?: string }): Promise<void>;
   on(event: "closed", listener: () => void): void;
   close(): void;
+  show?(): void;
+  focus?(): void;
   isDestroyed(): boolean;
-  webContents: { getURL(): string; on(event: string, listener: (...args: unknown[]) => void): void; setWindowOpenHandler(handler: (details: { url: string }) => { action: "deny" | "allow" }): void };
+  webContents: {
+    getURL(): string;
+    session?: ElectronSession;
+    setUserAgent?(userAgent: string): void;
+    on(event: string, listener: (...args: unknown[]) => void): void;
+    setWindowOpenHandler(handler: (details: { url: string }) => { action: "deny" | "allow" }): void;
+  };
 };
-type ElectronRemote = { BrowserWindow: new (options: Record<string, unknown>) => ElectronWindow; getCurrentWindow(): unknown };
+type ElectronRemote = {
+  BrowserWindow: new (options: Record<string, unknown>) => ElectronWindow;
+  getCurrentWindow(): unknown;
+  session?: {
+    defaultSession?: ElectronSession;
+    fromPartition?(partition: string): ElectronSession;
+  };
+};
 
 function electronRemote(): ElectronRemote | null {
   try {
@@ -3639,15 +4742,94 @@ function electronRemote(): ElectronRemote | null {
   }
 }
 
+/** Returns the Electron session + partition used by our YouTube webviews and cookie importer. */
+function youTubeSession(): { session: ElectronSession; partition: string } | null {
+  const remote = electronRemote();
+  if (!remote) return null;
+  try {
+    if (remote.session?.fromPartition) {
+      const ses = remote.session.fromPartition(YT_PARTITION);
+      if (ses?.cookies) {
+        ses.setUserAgent?.(cleanChromeUserAgent());
+        return { session: ses, partition: YT_PARTITION };
+      }
+    }
+    const fallback = (remote.getCurrentWindow() as { webContents?: { session?: ElectronSession } } | null)?.webContents?.session
+      || remote.session?.defaultSession;
+    if (fallback?.cookies) return { session: fallback, partition: "" };
+  } catch (error) {
+    console.warn("[Content Library] YouTube session lookup failed", error);
+  }
+  return null;
+}
+
+/** Installs user-exported YouTube cookies into the YouTube webview's persistent Electron session. */
+async function importYouTubeCookies(cookies: ParsedYouTubeCookie[]): Promise<number> {
+  const yt = youTubeSession();
+  if (!yt) throw new Error(t("当前环境无法写入 Obsidian 会话 Cookie，请确认在桌面版 Obsidian 中使用。"));
+  const defaultExpiry = Math.floor(Date.now() / 1000) + 180 * 24 * 3600;
+  let saved = 0;
+  for (const cookie of cookies) {
+    const isGoogle = Boolean(cookie.domain && /google\.com$/i.test(cookie.domain));
+    const url = isGoogle ? "https://www.google.com" : "https://www.youtube.com";
+    const isHostOnly = cookie.name.startsWith("__Host-");
+    const isThirdParty = /^__Secure-3P/i.test(cookie.name);
+    const details: ElectronCookie = {
+      url,
+      name: cookie.name,
+      value: cookie.value,
+      path: isHostOnly ? "/" : (cookie.path || "/"),
+      secure: cookie.secure !== false || cookie.name.startsWith("__Secure-") || isHostOnly,
+      httpOnly: false,
+      sameSite: isThirdParty ? "no_restriction" : "lax",
+      expirationDate: cookie.expirationDate && cookie.expirationDate > Date.now() / 1000 ? cookie.expirationDate : defaultExpiry,
+    };
+    if (!isHostOnly) details.domain = cookie.domain || ".youtube.com";
+    try {
+      await yt.session.cookies.set(details);
+      saved += 1;
+    } catch (error) {
+      console.warn("[Content Library] Failed to set YouTube cookie", cookie.name, error);
+    }
+  }
+  yt.session.flushStorageData?.();
+  return saved;
+}
+
+async function clearYouTubeCookies(): Promise<void> {
+  const yt = youTubeSession();
+  if (!yt) return;
+  for (const domain of ["youtube.com", "google.com"]) {
+    try {
+      const existing = await yt.session.cookies.get({ domain });
+      for (const cookie of existing) {
+        const host = (cookie.domain || domain).replace(/^\./, "");
+        const scheme = cookie.secure ? "https" : "http";
+        await yt.session.cookies.remove(`${scheme}://${host}${cookie.path || "/"}`, cookie.name).catch(() => undefined);
+      }
+    } catch {
+      // Ignore removal errors on individual domains.
+    }
+  }
+  yt.session.flushStorageData?.();
+}
+
 /**
  * Opens a site's login page in its own full-size window, centred on screen. It shares Obsidian's
- * session, so the login is what the players use. Closes itself once `loggedIn(url)` is true.
- * Falls back to an in-app window where a separate window isn't available.
+ * session (or an isolated partition when requested), so the login is what the players use.
+ * Closes itself once `loggedIn(url)` is true. Falls back to an in-app window where unavailable.
  */
-function openSiteLogin(app: App, heading: string, loginUrl: string, loggedIn: (url: string) => boolean, onDone: () => void): void {
+function openSiteLogin(
+  app: App,
+  heading: string,
+  loginUrl: string,
+  loggedIn: (url: string) => boolean,
+  onDone: () => void,
+  options: { userAgent?: string; description?: string; partition?: string } = {},
+): void {
   const remote = electronRemote();
   if (!remote) {
-    new SiteLoginModal(app, heading, loginUrl, onDone).open();
+    new SiteLoginModal(app, heading, loginUrl, onDone, options).open();
     return;
   }
   let finished = false;
@@ -3657,6 +4839,8 @@ function openSiteLogin(app: App, heading: string, loginUrl: string, loggedIn: (u
     onDone();
   };
   try {
+    const webPreferences: Record<string, unknown> = { contextIsolation: true, nodeIntegration: false };
+    if (options.partition) webPreferences.partition = options.partition;
     const win = new remote.BrowserWindow({
       width: 1180,
       height: 780,
@@ -3664,11 +4848,13 @@ function openSiteLogin(app: App, heading: string, loginUrl: string, loggedIn: (u
       title: heading,
       parent: remote.getCurrentWindow(),
       autoHideMenuBar: true,
-      webPreferences: { contextIsolation: true, nodeIntegration: false },
+      webPreferences,
     });
+    if (options.userAgent) win.webContents.setUserAgent?.(options.userAgent);
+    const loadOpts = options.userAgent ? { userAgent: options.userAgent } : undefined;
     // Keep everything in this window (Obsidian would send new windows to the browser).
     win.webContents.setWindowOpenHandler(({ url }) => {
-      void win.loadURL(url);
+      void win.loadURL(url, loadOpts);
       return { action: "deny" };
     });
     const check = () => {
@@ -3681,15 +4867,127 @@ function openSiteLogin(app: App, heading: string, loginUrl: string, loggedIn: (u
     win.webContents.on("did-navigate", check);
     win.webContents.on("did-navigate-in-page", check);
     win.on("closed", finish);
-    void win.loadURL(loginUrl);
+    win.show?.();
+    win.focus?.();
+    void win.loadURL(loginUrl, loadOpts).catch((error) => {
+      console.warn("[Content Library] Login window loadURL failed, using in-app modal", error);
+      if (!win.isDestroyed()) win.close();
+      if (!finished) new SiteLoginModal(app, heading, loginUrl, onDone, options).open();
+    });
   } catch (error) {
     console.warn("[Content Library] Login window failed, using the in-app one", error);
-    if (!finished) new SiteLoginModal(app, heading, loginUrl, onDone).open();
+    if (!finished) new SiteLoginModal(app, heading, loginUrl, onDone, options).open();
+  }
+}
+
+class YouTubeLoginModal extends Modal {
+  private settled = false;
+
+  constructor(
+    app: App,
+    private onImported: () => void,
+    private onCancelled: () => void,
+    private onDirectLogin: () => void,
+  ) {
+    super(app);
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("cld-note-modal");
+    contentEl.createEl("h2", { text: t("登录 YouTube") });
+    contentEl.createEl("p", {
+      cls: "setting-item-description",
+      text: t("Google 会拦截内嵌窗口直接输入密码登录，最稳妥的方法是直接复用你浏览器里已经登录好的 YouTube 会话（仅保存在本机 Obsidian 中）："),
+    });
+    const steps = contentEl.createEl("ol", { cls: "cld-yt-login-steps" });
+    steps.createEl("li", { text: t("在 Chrome / Safari / Edge 里打开已登录的 youtube.com。") });
+    steps.createEl("li", {
+      text: t("按 Cmd + Option + I（Windows 按 F12）打开开发者工具 → 点“网络 / Network”→ 顶部筛选项点“Doc / 文档”→ 刷新页面 → 点开第一条 www.youtube.com 请求。"),
+    });
+    steps.createEl("li", {
+      text: t("在右侧 Headers → Request Headers 里找到 cookie 这一行，右键点“复制值 / Copy value”（或右键该请求点 Copy as cURL），粘贴到下面后点“导入并刷新播放器”。"),
+    });
+
+    const form = contentEl.createEl("form", { cls: "cld-note-modal-form" });
+    const textarea = form.createEl("textarea", {
+      cls: "cld-yt-cookie-input",
+      attr: {
+        rows: "5",
+        placeholder: t("粘贴 Copy as cURL、Cookie 请求头，或 cookies.txt 内容…"),
+        spellcheck: "false",
+        "aria-label": t("YouTube Cookie"),
+      },
+    });
+    const actions = form.createDiv({ cls: "cld-note-modal-actions" });
+    const openBrowser = actions.createEl("button", { text: t("打开 YouTube ↗"), attr: { type: "button" } });
+    openBrowser.addEventListener("click", () => void openExternalUrl("https://www.youtube.com/"));
+    const direct = actions.createEl("button", { text: t("尝试直接登录"), attr: { type: "button", title: t("在独立会话窗口中尝试直接登录 Google") } });
+    direct.addEventListener("click", () => {
+      this.settled = true;
+      this.close();
+      this.onDirectLogin();
+    });
+    const clear = actions.createEl("button", { cls: "mod-warning", text: t("清除登录"), attr: { type: "button" } });
+    clear.addEventListener("click", async () => {
+      await clearYouTubeCookies();
+      new Notice(t("已清除 Obsidian 里保存的 YouTube 登录状态。"));
+      this.settled = true;
+      this.close();
+      this.onImported();
+    });
+    const submit = actions.createEl("button", { cls: "mod-cta", text: t("导入并刷新播放器"), attr: { type: "submit" } });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const { cookies: parsed, curlHadNoCookie } = parseYouTubeCookiesDetailed(textarea.value);
+      if (!parsed.length) {
+        new Notice(
+          curlHadNoCookie
+            ? t("你复制的这条 cURL 里不包含 Cookie（可能选了静态资源/缓存请求，或 Safari 不会在 cURL 里带 Cookie）。请在 Network 顶部点“Doc”筛选并刷新 youtube.com，点开 www.youtube.com 请求 → Headers → Request Headers → 找到 cookie 这一行复制它的值。")
+            : t("没能识别出 Cookie，请确认复制的是 www.youtube.com 请求里的 cookie 值、Copy as cURL 或 cookies.txt。"),
+          8000,
+        );
+        textarea.focus();
+        return;
+      }
+      if (!hasYouTubeAuthCookie(parsed)) {
+        new Notice(t("没有找到 YouTube 登录凭证（如 SAPISID / LOGIN_INFO）。请确认浏览器里已登录 YouTube 后再复制。"), 7000);
+        textarea.focus();
+        return;
+      }
+      submit.disabled = true;
+      submit.setText(t("导入中…"));
+      try {
+        const count = await importYouTubeCookies(parsed);
+        if (!count) throw new Error(t("写入 Cookie 失败，请重试。"));
+        new Notice(t("已导入 YouTube 登录状态（{count} 条 Cookie），正在刷新播放器…", { count }));
+        this.settled = true;
+        this.close();
+        this.onImported();
+      } catch (error) {
+        new Notice(error instanceof Error ? error.message : t("导入失败，请重试。"), 6000);
+        submit.disabled = false;
+        submit.setText(t("导入并刷新播放器"));
+      }
+    });
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+    if (!this.settled) this.onCancelled();
   }
 }
 
 class SiteLoginModal extends Modal {
-  constructor(app: App, private heading: string, private loginUrl: string, private onDone: () => void) {
+  constructor(
+    app: App,
+    private heading: string,
+    private loginUrl: string,
+    private onDone: () => void,
+    private options: { userAgent?: string; description?: string; partition?: string } = {},
+  ) {
     super(app);
   }
 
@@ -3698,9 +4996,14 @@ class SiteLoginModal extends Modal {
     contentEl.empty();
     modalEl.addClass("cld-bili-login-modal");
     contentEl.createEl("h2", { text: this.heading });
-    contentEl.createEl("p", { cls: "setting-item-description", text: t("登录后点“完成”，播放器会重新加载，之后就可以在播放器右下角选清晰度。登录只保存在这台电脑的 Obsidian 里。") });
+    contentEl.createEl("p", {
+      cls: "setting-item-description",
+      text: this.options.description || t("登录后点“完成”，播放器会重新加载，之后就可以在播放器右下角选清晰度。登录只保存在这台电脑的 Obsidian 里。"),
+    });
     const webview = document.createElement("webview");
     webview.addClass("cld-bili-login-view");
+    if (this.options.partition) webview.setAttribute("partition", this.options.partition);
+    if (this.options.userAgent) webview.setAttribute("useragent", this.options.userAgent);
     webview.setAttribute("src", this.loginUrl);
     webview.setAttribute("allowpopups", "");
     contentEl.appendChild(webview);
@@ -3738,20 +5041,20 @@ class VideoLinkModal extends Modal {
     const form = contentEl.createEl("form", { cls: "cld-note-modal-form" });
     const input = form.createEl("input", {
       cls: "cld-note-title-input",
-      attr: { type: "text", placeholder: t("YouTube / B站 / 夸克网盘链接，或 BV 号"), autocomplete: "off", "aria-label": t("视频链接") },
+      attr: { type: "text", placeholder: t("YouTube / B站 / 抖音 / 小红书 / 夸克网盘链接，或 BV 号"), autocomplete: "off", "aria-label": t("视频链接") },
     });
-    // 夸克网盘 has no public metadata: the name can be typed, or is read from the player later.
+    // 夸克网盘 / 抖音 / 小红书 may not expose public metadata: name can be typed or read from share text / player.
     const quarkHint = form.createEl("p", { cls: "setting-item-description", text: t("夸克网盘：在网页版打开视频，复制地址栏的链接（pan.quark.cn/list#/video/…）。") });
     const titleInput = form.createEl("input", {
       cls: "cld-note-title-input",
-      attr: { type: "text", placeholder: t("视频名称（可不填，第一次播放时自动读取）"), autocomplete: "off", "aria-label": t("视频名称") },
+      attr: { type: "text", placeholder: t("视频名称（可不填，会自动从分享文字或播放页读取）"), autocomplete: "off", "aria-label": t("视频名称") },
     });
     quarkHint.hide();
     titleInput.hide();
     input.addEventListener("input", () => {
-      const isQuark = videoPlatform(extractVideoUrl(input.value)) === "quark";
-      quarkHint.toggle(isQuark);
-      titleInput.toggle(isQuark);
+      const platform = videoPlatform(extractVideoUrl(input.value));
+      quarkHint.toggle(platform === "quark");
+      titleInput.toggle(platform === "quark" || platform === "douyin" || platform === "xiaohongshu");
     });
     const actions = form.createDiv({ cls: "cld-note-modal-actions" });
     const cancel = actions.createEl("button", { text: t("取消"), attr: { type: "button" } });
@@ -3759,10 +5062,11 @@ class VideoLinkModal extends Modal {
     cancel.addEventListener("click", () => this.close());
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const link = extractVideoUrl(input.value);
+      const raw = input.value.trim();
+      const link = extractVideoUrl(raw);
       const platform = videoPlatform(link);
       if (!platform) {
-        new Notice(t("请粘贴 YouTube、B站或夸克网盘的视频链接。"));
+        new Notice(t("请粘贴 YouTube、B站、抖音、小红书或夸克网盘的视频链接。"));
         input.focus();
         return;
       }
@@ -3774,7 +5078,8 @@ class VideoLinkModal extends Modal {
       create.disabled = true;
       create.setText(t("获取中…"));
       try {
-        await this.onSubmitLink(link, platform === "quark" ? titleInput.value : "");
+        const wantsTitle = platform === "quark" || platform === "douyin" || platform === "xiaohongshu";
+        await this.onSubmitLink(raw, wantsTitle ? titleInput.value : "");
         this.close();
       } catch (error) {
         console.warn("[Content Library] Video link failed", error);
@@ -3804,12 +5109,12 @@ class MusicPlaylistModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("cld-note-modal");
-    contentEl.createEl("h2", { text: t("添加歌单或视频") });
+    contentEl.createEl("h2", { text: t("添加音乐") });
     contentEl.createEl("p", { text: `${t("保存到：{name}", { name: this.sourceName })} · ${t("粘贴分享链接即可")}` });
     const form = contentEl.createEl("form", { cls: "cld-note-modal-form" });
     const input = form.createEl("input", {
       cls: "cld-note-title-input",
-      attr: { type: "url", placeholder: t("网易云 / QQ 音乐 / YouTube 链接"), autocomplete: "off", "aria-label": t("歌单或视频链接") },
+      attr: { type: "text", placeholder: t("网易云 / QQ 音乐 / YouTube 的单曲、歌单或专辑链接"), autocomplete: "off", "aria-label": t("音乐链接") },
     });
     const titleInput = form.createEl("input", {
       cls: "cld-note-title-input",
@@ -3821,8 +5126,8 @@ class MusicPlaylistModal extends Modal {
     cancel.addEventListener("click", () => this.close());
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const url = input.value.trim();
-      if (!/^https?:\/\/(?:www\.)?(?:music\.163\.com|y\.qq\.com|i\.y\.qq\.com|c6\.y\.qq\.com)\//i.test(url) && !isYouTubeUrl(url)) {
+      const url = normalizeMusicLink(input.value);
+      if (!isSupportedMusicUrl(url) && !isMusicShortLink(url)) {
         new Notice(t("请粘贴网易云、QQ 音乐或 YouTube 的分享链接。"));
         input.focus();
         return;

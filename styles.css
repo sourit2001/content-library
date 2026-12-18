@@ -114,13 +114,13 @@
 }
 .cld-root.cld-theme-glass .cld-glass:not(.cld-hero),
 .cld-root.cld-theme-glass .cld-content-card {
-  background: color-mix(in srgb, var(--cld-card) 58%, transparent) !important;
+  background: color-mix(in srgb, color-mix(in srgb, var(--cld-card) 58%, transparent) var(--cld-glass-keep, 100%), transparent) !important;
   border-color: color-mix(in srgb, white 22%, transparent);
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, white 22%, transparent),
     0 12px 30px color-mix(in srgb, black 14%, transparent);
-  backdrop-filter: blur(20px) saturate(130%);
-  -webkit-backdrop-filter: blur(20px) saturate(130%);
+  backdrop-filter: blur(calc(20px * var(--cld-glass-blur, 1))) saturate(130%);
+  -webkit-backdrop-filter: blur(calc(20px * var(--cld-glass-blur, 1))) saturate(130%);
 }
 
 /* Keep the system dark fallback less specific than each theme palette. */
@@ -197,7 +197,7 @@
   flex-direction: column !important;
   align-items: stretch !important;
   justify-content: flex-start !important;
-  background-color: var(--cld-glass) !important;
+  background-color: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent) !important;
   background-image: none !important;
   color: var(--cld-ink) !important;
   -webkit-text-fill-color: var(--cld-ink) !important;
@@ -276,12 +276,12 @@
 
 .cld-glass {
   border: 1px solid color-mix(in srgb, var(--cld-ink) 9%, transparent);
-  background: var(--cld-glass);
+  background: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent);
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, var(--cld-card) 80%, transparent),
     0 18px 46px color-mix(in srgb, var(--cld-ink) 8%, transparent);
-  backdrop-filter: blur(26px) saturate(115%);
-  -webkit-backdrop-filter: blur(26px) saturate(115%);
+  backdrop-filter: blur(calc(26px * var(--cld-glass-blur, 1))) saturate(115%);
+  -webkit-backdrop-filter: blur(calc(26px * var(--cld-glass-blur, 1))) saturate(115%);
 }
 
 .cld-layout {
@@ -418,7 +418,7 @@
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-folder-nav {
   border: 0;
-  background-color: color-mix(in srgb, var(--cld-card) 64%, transparent);
+  background-color: color-mix(in srgb, color-mix(in srgb, var(--cld-card) 64%, transparent) var(--cld-glass-keep, 100%), transparent);
   color: var(--cld-ink);
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-folder-nav:hover,
@@ -611,7 +611,7 @@
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-episode-row {
   border: 1px solid color-mix(in srgb, var(--cld-ink) 9%, transparent);
-  background-color: var(--cld-glass);
+  background-color: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent);
   color: var(--cld-ink);
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-episode-row:hover {
@@ -660,7 +660,7 @@
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--cld-ink) 13%, transparent);
   border-radius: 20px;
-  background: var(--cld-glass);
+  background: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent);
   color: var(--cld-ink);
   -webkit-text-fill-color: var(--cld-ink);
   text-align: left;
@@ -671,7 +671,7 @@
 .cld-content-card:hover { transform: translateY(-3px); }
 .cld-content-card.is-selected {
   border-color: color-mix(in srgb, var(--cld-ink) 32%, transparent);
-  background-color: color-mix(in srgb, var(--cld-ink) 13%, var(--cld-glass));
+  background-color: color-mix(in srgb, var(--cld-ink) 13%, color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent));
   box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--cld-ink) 18%, transparent), 0 12px 28px color-mix(in srgb, var(--cld-ink) 12%, transparent);
 }
 .cld-card-cover {
@@ -749,7 +749,7 @@
 .cld-music-playlist-stack { display: grid; gap: 18px; margin-top: 16px; }
 .cld-layout.is-music { grid-template-columns: 182px minmax(0, 1fr); }
 .cld-music-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; margin-top: 18px; }
-.workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-card { position: relative; display: block; min-width: 0; min-height: 230px; padding: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--cld-ink) 10%, transparent); border-radius: 18px; background: var(--cld-glass) !important; color: var(--cld-card) !important; text-align: left; transition: transform .18s ease, box-shadow .18s ease; }
+.workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-card { position: relative; display: block; min-width: 0; min-height: 230px; padding: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--cld-ink) 10%, transparent); border-radius: 18px; background: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent) !important; color: var(--cld-card) !important; text-align: left; transition: transform .18s ease, box-shadow .18s ease; }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-card:hover { transform: translateY(-2px); box-shadow: 0 14px 30px color-mix(in srgb, var(--cld-ink) 14%, transparent); }
 .cld-music-card-cover { position: absolute; inset: 0; display: grid; place-items: end start; padding: 12px; background: linear-gradient(145deg, color-mix(in srgb, var(--cld-a) 40%, var(--cld-card)), color-mix(in srgb, var(--cld-ink) 74%, var(--cld-card))); background-position: center; background-size: cover; color: var(--cld-card); }
 .cld-music-card-cover::after { content: ""; position: absolute; inset: 35% 0 0; background: linear-gradient(180deg, transparent, rgb(0 0 0 / 72%)); pointer-events: none; }
@@ -786,15 +786,15 @@
 .cld-music-track-more { display: block; margin-top: 10px; color: var(--cld-muted); }
 .cld-music-track-count { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; color: var(--cld-muted); }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-track {
-  background: color-mix(in srgb, var(--cld-ink) 9%, var(--cld-glass)) !important;
-  background-color: color-mix(in srgb, var(--cld-ink) 9%, var(--cld-glass)) !important;
+  background: color-mix(in srgb, var(--cld-ink) 9%, color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent)) !important;
+  background-color: color-mix(in srgb, var(--cld-ink) 9%, color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent)) !important;
   border-color: color-mix(in srgb, var(--cld-ink) 12%, transparent) !important;
   color: var(--cld-ink) !important;
   -webkit-text-fill-color: var(--cld-ink) !important;
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-track:hover {
-  background: color-mix(in srgb, var(--cld-ink) 17%, var(--cld-glass)) !important;
-  background-color: color-mix(in srgb, var(--cld-ink) 17%, var(--cld-glass)) !important;
+  background: color-mix(in srgb, var(--cld-ink) 17%, color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent)) !important;
+  background-color: color-mix(in srgb, var(--cld-ink) 17%, color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent)) !important;
 }
 .workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-music-track :is(strong, small, span) {
   color: inherit !important;
@@ -1082,7 +1082,7 @@
 }
 .cld-related-links { grid-column: 1; display: grid; gap: 10px; min-width: 0; }
 .cld-related-link-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
-.workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-related-link-card { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; min-width: 0; padding: 8px; border: 1px solid color-mix(in srgb, var(--cld-ink) 10%, transparent); border-radius: 16px; background-color: var(--cld-glass); color: var(--cld-ink); text-align: left; }
+.workspace-leaf-content[data-type="content-library-dashboard-view"] .cld-root button.cld-related-link-card { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; min-width: 0; padding: 8px; border: 1px solid color-mix(in srgb, var(--cld-ink) 10%, transparent); border-radius: 16px; background-color: color-mix(in srgb, var(--cld-glass) var(--cld-glass-keep, 100%), transparent); color: var(--cld-ink); text-align: left; }
 .cld-related-link-image { display: grid; width: 72px; min-height: 72px; place-items: center; border-radius: 11px; background: color-mix(in srgb, var(--cld-a) 18%, var(--cld-card)); background-position: center; background-size: cover; }
 .cld-related-link-copy { display: grid; align-content: center; gap: 3px; min-width: 0; }
 .cld-related-link-copy :is(strong, small, p) { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1768,12 +1768,19 @@
 .cld-yt-dock-grip svg { width: 14px; height: 14px; }
 .cld-yt-dock-bar .cld-icon-button { cursor: pointer; }
 .cld-yt-dock-bar .cld-icon-button.is-hidden { display: none; }
+.cld-yt-dock-bar .cld-yt-dock-login.is-attention { color: var(--text-accent); background: color-mix(in srgb, var(--interactive-accent) 18%, transparent); }
+.cld-yt-login-steps { margin: 8px 0 12px; padding-left: 20px; font-size: var(--font-ui-small); color: var(--text-muted); line-height: 1.6; }
+.cld-yt-login-steps li + li { margin-top: 4px; }
+.cld-yt-cookie-input { width: 100%; min-height: 108px; resize: vertical; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--background-modifier-border); background: var(--background-primary); color: var(--text-normal); }
 .cld-yt-dock-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-ui-smaller); color: var(--text-muted); }
 .cld-yt-dock-frame { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; }
 .cld-yt-dock.is-dragging .cld-yt-dock-frame { pointer-events: none; }
 /* Collapsed, not hidden: the iframe stays loaded so the music keeps playing. */
 .cld-yt-dock.is-fixed-height .cld-yt-dock-frame { aspect-ratio: auto; height: var(--cld-dock-frame-height, 86px); }
-.cld-yt-dock.is-minimized .cld-yt-dock-frame { height: 0 !important; aspect-ratio: auto; }
+.cld-yt-dock.is-minimized .cld-yt-dock-frame { height: 0 !important; aspect-ratio: auto; padding-top: 0 !important; padding-bottom: 0 !important; overflow: hidden !important; }
+.cld-dock-video { background: #000; object-fit: contain; }
+.cld-dock-audio-wrap { display: flex; align-items: center; padding: 8px 10px; box-sizing: border-box; background: var(--background-secondary); }
+.cld-dock-audio { width: 100%; height: 42px; display: block; }
 .cld-music-track-open.is-link { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 
 .cld-music-track.is-unavailable { opacity: 0.45; }
@@ -2547,3 +2554,20 @@
 .cld-yt-dock webview.cld-yt-dock-frame { display: flex; }
 .cld-yt-dock.is-inline webview.cld-yt-dock-frame { height: var(--cld-inline-height, auto) !important; }
 .cld-yt-dock.is-dragging webview.cld-yt-dock-frame { pointer-events: none; }
+/* Imported books (EPUB) */
+.cld-epub-pending { display: grid; justify-items: start; gap: 14px; max-width: 560px; padding: 48px 28px; }
+.cld-epub-pending h1 { margin: 0; font-size: 26px; line-height: 1.25; }
+.cld-epub-pending p { margin: 0; color: var(--cld-muted, var(--text-muted)); line-height: 1.7; }
+.cld-epub-pending .cld-primary-button { width: auto; }
+.cld-reader-header-actions .cld-book-read-button { width: auto; margin-top: 0; padding: 7px 14px; }
+.cld-reading-page a.internal-link.cld-chapter-done { opacity: 0.6; }
+.cld-reading-page a.internal-link.cld-chapter-done::after { content: " ✓"; }
+
+/* Glass transparency setting: --cld-glass-keep / --cld-glass-blur are set on .cld-root.
+   Panels that float over other content keep the full frosting so they stay readable. */
+.cld-mini-player,
+.cld-selection-toolbar,
+.cld-inline-note-editor { --cld-glass-keep: 100%; --cld-glass-blur: 1; }
+@container content-library (max-width: 980px) {
+  .cld-ai-drawer { --cld-glass-keep: 100%; --cld-glass-blur: 1; }
+}

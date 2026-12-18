@@ -1,7 +1,7 @@
 /** 视频收藏: YouTube and Bilibili links resolved into one video with chapters and its description. */
 import { requestUrl } from "obsidian";
 
-export type VideoPlatform = "youtube" | "bilibili" | "quark";
+export type VideoPlatform = "youtube" | "bilibili" | "quark" | "douyin" | "xiaohongshu" | "local";
 
 export interface VideoChapter {
   /** Seconds from the start of the video (or of the part, for multi-part Bilibili videos). */
@@ -37,19 +37,25 @@ export const VIDEO_PLATFORM_LABELS: Record<VideoPlatform, string> = {
   youtube: "YouTube",
   bilibili: "B站",
   quark: "夸克网盘",
+  douyin: "抖音",
+  xiaohongshu: "小红书",
+  local: "本地视频",
 };
 
-/** Title used for a 夸克网盘 video until its file name is read from the player page. */
+/** Placeholder titles until the real name is read from the player page. */
 export const QUARK_PLACEHOLDER_TITLE = "夸克网盘视频";
+export const DOUYIN_PLACEHOLDER_TITLE = "抖音视频";
+export const XHS_PLACEHOLDER_TITLE = "小红书视频";
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
 const BILI_HEADERS = { "User-Agent": UA, Referer: "https://www.bilibili.com/", Accept: "application/json, text/plain, */*" };
 
 /** Pulls the first link out of pasted share text ("【标题】 https://b23.tv/xxxx"). A bare BV id also works. */
 export function extractVideoUrl(raw: string): string {
   const value = (raw || "").trim();
-  const match = value.match(/https?:\/\/[^\s"'<>，。）)】]+/i);
-  if (match) return match[0].replace(/[.,;!?]+$/, "");
+  const match = value.match(/https?:\/\/[^\s"'<>，。；！？（）【】《》「」『』]+/i);
+  if (match) return match[0].replace(/[.,;!?)\]}>]+$/, "");
   const bv = value.match(/\b(BV[0-9A-Za-z]{10})\b/)?.[1];
   return bv ? `https://www.bilibili.com/video/${bv}` : "";
 }
@@ -59,6 +65,8 @@ export function videoPlatform(url: string): VideoPlatform | null {
   if (/^https?:\/\/(?:www\.|m\.)?bilibili\.com\/(?:video|list|festival|bangumi)?/i.test(url)) return "bilibili";
   if (/^https?:\/\/(?:b23\.tv|bili2233\.cn|bili22\.cn|bili33\.cn)\//i.test(url)) return "bilibili";
   if (/^https?:\/\/(?:pan\.quark\.cn|drive\.quark\.cn)\//i.test(url)) return "quark";
+  if (/^https?:\/\/(?:(?:www|m|v)\.)?(?:douyin|iesdouyin)\.com\//i.test(url)) return "douyin";
+  if (/^https?:\/\/(?:(?:www|m)\.)?xiaohongshu\.com\//i.test(url) || /^https?:\/\/(?:www\.)?xhslink\.(?:com|cn)\//i.test(url)) return "xiaohongshu";
   return null;
 }
 
@@ -79,6 +87,8 @@ export async function resolveVideoLink(raw: string, title = ""): Promise<VideoIn
   const platform = videoPlatform(url);
   if (!platform) throw new Error("unsupported");
   if (platform === "quark") return resolveQuark(url, title);
+  if (platform === "douyin") return resolveDouyin(raw, url, title);
+  if (platform === "xiaohongshu") return resolveXiaohongshu(raw, url, title);
   return platform === "youtube" ? resolveYouTube(url) : resolveBilibili(url);
 }
 
@@ -101,6 +111,187 @@ function resolveQuark(url: string, title: string): VideoInfo {
     duration: 0,
     published: "",
     description: "",
+    chapters: [],
+    chapterSource: "",
+    aspect: 0,
+  };
+}
+
+// ---------- Douyin (抖音) & Xiaohongshu (小红书) ----------
+
+function douyinId(url: string): string {
+  return url.match(/\/(?:video|note)\/(\d{15,22})/)?.[1]
+    || url.match(/[?&]modal_id=(\d{15,22})/)?.[1]
+    || url.match(/\/share\/(?:video|note)\/(\d{15,22})/)?.[1]
+    || "";
+}
+
+function douyinShortCode(url: string): string {
+  return url.match(/v\.(?:ies)?douyin\.com\/([0-9A-Za-z_-]+)/i)?.[1] || "";
+}
+
+function xhsId(url: string): string {
+  return url.match(/\/(?:explore|discovery\/item|user\/profile\/[^/?#]+)\/([0-9a-f]{20,32})/i)?.[1] || "";
+}
+
+function xhsShortCode(url: string): string {
+  return url.match(/xhslink\.(?:com|cn)\/(?:[a-z]+\/)?([0-9A-Za-z_-]+)/i)?.[1] || "";
+}
+
+function metaContent(html: string, name: string): string {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const raw = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1]
+    || html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`, "i"))?.[1]
+    || "";
+  return decodeBasicEntities(raw).trim();
+}
+
+function decodeBasicEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function parseDouyinShareText(raw: string): { title: string; author: string } {
+  const beforeUrl = (raw || "").split(/https?:\/\//i)[0] || "";
+  const author = beforeUrl.match(/看看【(.+?)的作品】/)?.[1]?.trim() || "";
+  const cleaned = beforeUrl
+    .replace(/^[\d.]+\s*/, "")
+    .replace(/^[A-Za-z0-9@./:_-]+\s+/, "")
+    .replace(/复制打开抖音[，,\s]*/g, "")
+    .replace(/看看【.+?的作品】/g, "")
+    .replace(/^\s*[-—:：]\s*/, "")
+    .trim();
+  const title = cleaned.length >= 2 && cleaned.length <= 160 ? cleaned : "";
+  return { title, author };
+}
+
+function parseXhsShareText(raw: string): { title: string; author: string } {
+  const text = (raw || "").trim();
+  const bracket = text.match(/【(.+?)\s*[-–|｜]\s*(.+?)\s*[|｜]\s*小红书/);
+  if (bracket) return { title: bracket[1].trim(), author: bracket[2].trim() };
+  const beforeUrl = text.split(/https?:\/\//i)[0] || "";
+  const authorMatch = beforeUrl.match(/^\d*\s*([^\s，。！!]{1,30})发布了一篇小红书笔记/);
+  const author = authorMatch ? authorMatch[1].trim() : "";
+  const cleaned = beforeUrl
+    .replace(/^\d+\s+/, "")
+    .replace(/[^\s，。！!]+发布了一篇小红书笔记[，,\s]*快来看吧[！!]?/g, "")
+    .replace(/😆[^😆]*😆/g, "")
+    .replace(/复制本条信息.*$/g, "")
+    .replace(/把文字复制下来.*$/g, "")
+    .replace(/打开【小红书】.*$/g, "")
+    .replace(/\s*[-–|｜]\s*小红书.*$/g, "")
+    .replace(/[.…]+$/, "")
+    .trim();
+  const title = cleaned.length >= 2 ? cleaned.slice(0, 80).trim() : "";
+  return { title, author };
+}
+
+async function resolveDouyin(raw: string, initialUrl: string, customTitle = ""): Promise<VideoInfo> {
+  const share = parseDouyinShareText(raw);
+  let url = initialUrl;
+  let videoId = douyinId(url);
+  let title = customTitle.trim();
+  let author = share.author;
+  let cover = "";
+  let description = "";
+
+  try {
+    const response = await requestUrl({
+      url,
+      method: "GET",
+      headers: { "User-Agent": MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9" },
+      throw: false,
+    });
+    const location = response.headers?.location || response.headers?.Location || "";
+    const page = response.text || "";
+    const foundId = videoId || douyinId(location) || douyinId(page) || page.match(/"aweme_id"\s*:\s*"(\d{15,22})"/)?.[1] || "";
+    if (foundId) {
+      videoId = foundId;
+      url = `https://www.douyin.com/video/${foundId}`;
+    }
+    const ogTitle = metaContent(page, "og:title").replace(/\s*[-–|｜]\s*抖音.*$/, "").trim();
+    const ogImage = metaContent(page, "og:image").replace(/^http:/i, "https:");
+    const ogDesc = metaContent(page, "og:description");
+    if (!title && ogTitle && !/^抖音$|^记录美好生活/.test(ogTitle)) title = ogTitle;
+    if (ogImage && /^https?:\/\//i.test(ogImage)) cover = ogImage;
+    if (ogDesc && !/^抖音让每一个人看见/.test(ogDesc)) description = ogDesc;
+  } catch (error) {
+    console.warn("[Content Library] Douyin resolve fallback to webview", error);
+  }
+
+  const keyId = videoId || douyinShortCode(initialUrl) || String(Date.now());
+  if (videoId && !/douyin\.com\/video\//i.test(url)) url = `https://www.douyin.com/video/${videoId}`;
+  return {
+    platform: "douyin",
+    url,
+    videoId: keyId,
+    part: 1,
+    key: `douyin:${keyId}`,
+    title: title || share.title || DOUYIN_PLACEHOLDER_TITLE,
+    author,
+    cover,
+    duration: 0,
+    published: "",
+    description,
+    chapters: [],
+    chapterSource: "",
+    aspect: 0,
+  };
+}
+
+async function resolveXiaohongshu(raw: string, initialUrl: string, customTitle = ""): Promise<VideoInfo> {
+  const share = parseXhsShareText(raw);
+  let url = initialUrl;
+  let noteId = xhsId(url);
+  let title = customTitle.trim();
+  let author = share.author;
+  let cover = "";
+  let description = "";
+
+  try {
+    const response = await requestUrl({
+      url,
+      method: "GET",
+      headers: { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9" },
+      throw: false,
+    });
+    const location = response.headers?.location || response.headers?.Location || "";
+    const page = response.text || "";
+    const ogUrl = metaContent(page, "og:url");
+    const candidate = [location, ogUrl].find((entry) => /xiaohongshu\.com\/(?:explore|discovery\/item|user\/profile)/i.test(entry)) || "";
+    const foundId = noteId || xhsId(candidate) || xhsId(page);
+    if (foundId) noteId = foundId;
+    // Only replace xhslink short URL if the expanded URL carries xsec_token; otherwise keep the short link so webview redirects with a fresh token.
+    if (/xhslink\.(?:com|cn)/i.test(initialUrl) && candidate && /[?&]xsec_token=/i.test(candidate)) {
+      url = candidate;
+    }
+    const ogTitle = metaContent(page, "og:title").replace(/\s*[-–|｜]\s*小红书.*$/, "").trim();
+    const ogImage = metaContent(page, "og:image").replace(/^http:/i, "https:");
+    const ogDesc = metaContent(page, "og:description");
+    if (!title && ogTitle && !/^小红书|你的生活兴趣社区|登录/.test(ogTitle)) title = ogTitle;
+    if (ogImage && /^https?:\/\//i.test(ogImage)) cover = ogImage;
+    if (ogDesc && !/^小红书|你的生活兴趣社区/.test(ogDesc)) description = ogDesc;
+  } catch (error) {
+    console.warn("[Content Library] Xiaohongshu resolve fallback to webview", error);
+  }
+
+  const keyId = noteId || xhsShortCode(initialUrl) || String(Date.now());
+  return {
+    platform: "xiaohongshu",
+    url,
+    videoId: keyId,
+    part: 1,
+    key: `xhs:${keyId}`,
+    title: title || share.title || XHS_PLACEHOLDER_TITLE,
+    author,
+    cover,
+    duration: 0,
+    published: "",
+    description,
     chapters: [],
     chapterSource: "",
     aspect: 0,
@@ -303,7 +494,7 @@ function roundAspect(value: number): number {
 
 /** Looks up only the picture shape of an already saved video (notes made before `aspect` existed). */
 export async function fetchVideoAspect(platform: VideoPlatform, videoId: string, part = 1): Promise<number> {
-  if (platform === "quark") return 0;
+  if (platform === "quark" || platform === "local" || platform === "douyin" || platform === "xiaohongshu") return 0;
   if (platform === "bilibili") {
     const view = await getJson<{ code?: number; data?: BiliView }>(`https://api.bilibili.com/x/web-interface/view?bvid=${videoId}`, BILI_HEADERS);
     const page = (view.data?.pages || []).find((entry) => entry.page === part) || view.data?.pages?.[0];
@@ -363,7 +554,7 @@ function uniqueChapters(chapters: VideoChapter[]): VideoChapter[] {
 
 /** Official embed player. `start` in seconds; YouTube gets the JS API so timestamps can seek without a reload. */
 export function videoEmbedUrl(platform: VideoPlatform, videoId: string, part = 1, start = 0, autoplay = false): string {
-  if (platform === "quark") return "";
+  if (platform === "quark" || platform === "local" || platform === "douyin" || platform === "xiaohongshu") return "";
   if (platform === "youtube") {
     const params = new URLSearchParams({ rel: "0", playsinline: "1", enablejsapi: "1" });
     if (start > 0) params.set("start", String(Math.floor(start)));
@@ -383,20 +574,29 @@ export function videoEmbedUrl(platform: VideoPlatform, videoId: string, part = 1
 
 /** Link to the video on its own site at a given second (used when the embed can't play). */
 export function videoUrlAt(url: string, platform: VideoPlatform, seconds: number): string {
-  if (!seconds || platform === "quark") return url;
+  if (!seconds || platform === "quark" || platform === "local" || platform === "douyin" || platform === "xiaohongshu") return url;
   const join = url.includes("?") ? "&" : "?";
   return platform === "youtube" ? `${url}${join}t=${Math.floor(seconds)}s` : `${url}${join}t=${Math.floor(seconds)}`;
 }
 
 /** Recovers platform, id and part from a saved video note's frontmatter. */
 export function videoFromFrontmatter(frontmatter: Record<string, unknown>): { platform: VideoPlatform; videoId: string; part: number; url: string } | null {
+  const localFile = str(frontmatter.video_file) || str(frontmatter.local_video);
+  if (frontmatter.platform === "local" || localFile) {
+    if (!localFile) return null;
+    return { platform: "local", videoId: localFile, part: 1, url: localFile };
+  }
   const url = str(frontmatter.url) || str(frontmatter.video_url);
-  const platform = (frontmatter.platform === "youtube" || frontmatter.platform === "bilibili" || frontmatter.platform === "quark")
+  const platform = (frontmatter.platform === "youtube" || frontmatter.platform === "bilibili" || frontmatter.platform === "quark" || frontmatter.platform === "douyin" || frontmatter.platform === "xiaohongshu")
     ? frontmatter.platform
     : videoPlatform(url);
   if (!platform) return null;
   const videoId = str(frontmatter.video_id)
-    || (platform === "youtube" ? youTubeId(url) : platform === "quark" ? quarkVideoId(url)?.id || "" : url.match(/(BV[0-9A-Za-z]{10})/)?.[1] || "");
+    || (platform === "youtube" ? youTubeId(url)
+      : platform === "quark" ? quarkVideoId(url)?.id || ""
+      : platform === "douyin" ? douyinId(url) || douyinShortCode(url) || url
+      : platform === "xiaohongshu" ? xhsId(url) || xhsShortCode(url) || url
+      : url.match(/(BV[0-9A-Za-z]{10})/)?.[1] || "");
   if (!videoId) return null;
   const part = Number(frontmatter.part) || Number(url.match(/[?&]p=(\d+)/)?.[1]) || 1;
   return { platform, videoId, part, url: url || (platform === "youtube" ? `https://www.youtube.com/watch?v=${videoId}` : `https://www.bilibili.com/video/${videoId}`) };

@@ -79,6 +79,8 @@ export interface DashboardSettings {
   /** 0–1 volume for theme pack ambient sound. */
   ambientVolume: number;
   themeMode: ThemeMode;
+  /** 0–100: how much clearer the glass panels are than the theme's own look (0 = unchanged). */
+  glassTransparency: number;
   /** Premium built-in themes the user used during their free window (kept for good). */
   claimedThemes: DashboardTheme[];
   annotationHighlight: AnnotationHighlight;
@@ -94,7 +96,7 @@ export interface DashboardSettings {
   contentProgress: Record<string, ContentProgress>;
   musicCollectionSnapshots: Record<string, MusicCollectionSnapshot>;
   /** AI chat sidebar. */
-  aiProvider: "claude" | "codex" | "grok" | "deepseek";
+  aiProvider: "claude" | "codex" | "grok" | "deepseek" | "pro";
   aiChatFolder: string;
   aiAttachActiveNote: boolean;
   /** Optional full paths to the CLIs when they aren't found automatically. */
@@ -105,6 +107,8 @@ export interface DashboardSettings {
   aiProxy: string;
   deepseekApiKey: string;
   deepseekModel: string;
+  /** Content Library Pro license key; empty when not subscribed. */
+  proLicenseKey: string;
   /** Set once the 播客收藏 (podcast links) source has been offered, so removing it sticks. */
   podcastLinksSeeded: boolean;
   podcastSubscriptions: PodcastSubscription[];
@@ -180,6 +184,7 @@ export const DEFAULT_SETTINGS: DashboardSettings = {
   licenses: {},
   ambientVolume: 0.5,
   themeMode: "system",
+  glassTransparency: 0,
   claimedThemes: [],
   annotationHighlight: "yellow",
   bannerPath: "",
@@ -201,6 +206,7 @@ export const DEFAULT_SETTINGS: DashboardSettings = {
   aiProxy: "",
   deepseekApiKey: "",
   deepseekModel: "deepseek-chat",
+  proLicenseKey: "",
   podcastLinksSeeded: false,
   podcastSubscriptions: [],
   videoLinksSeeded: false,

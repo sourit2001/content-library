@@ -8,9 +8,16 @@
  */
 import { FileSystemAdapter, Platform, requestUrl, type App } from "obsidian";
 import { t } from "./i18n";
+import { PRO_API_BASE, proEnabled, proErrorFrom, proHeaders } from "./pro";
 
-export type AIProviderId = "claude" | "codex" | "grok" | "deepseek";
-export type CliProviderId = Exclude<AIProviderId, "deepseek">;
+export type AIProviderId = "claude" | "codex" | "grok" | "deepseek" | "pro";
+/** Providers that call an HTTP API instead of a command-line tool. */
+export type ApiProviderId = "deepseek" | "pro";
+export type CliProviderId = Exclude<AIProviderId, ApiProviderId>;
+
+export function isApiProvider(id: AIProviderId): id is ApiProviderId {
+  return id === "deepseek" || id === "pro";
+}
 
 export interface AIProviderInfo {
   id: AIProviderId;
@@ -53,7 +60,19 @@ export const AI_PROVIDERS: AIProviderInfo[] = [
     login: "",
     note: "DeepSeek 没有可用订阅额度的命令行工具，需要在设置里填自己的 API Key，按量计费。",
   },
+  {
+    id: "pro",
+    label: "Pro",
+    install: "",
+    login: "",
+    note: "订阅 Pro 后不用自己配置 API Key，AI 由我们提供。对话内容会经由我们的服务器发给 DeepSeek 处理，服务器不保存内容。",
+  },
 ];
+
+/** Providers to offer in the UI: Pro only appears once its backend is configured. */
+export function availableProviders(): AIProviderInfo[] {
+  return AI_PROVIDERS.filter((provider) => provider.id !== "pro" || proEnabled());
+}
 
 export function providerInfo(id: AIProviderId): AIProviderInfo {
   return AI_PROVIDERS.find((provider) => provider.id === id) ?? AI_PROVIDERS[0]!;
@@ -80,6 +99,7 @@ export interface AIRunOptions {
   model: string;
   deepseekKey: string;
   deepseekModel: string;
+  proKey: string;
   onText: (fullText: string) => void;
   onActivity: (label: string) => void;
 }
@@ -298,6 +318,7 @@ export async function detectCli(provider: CliProviderId, override: string): Prom
 
 export function runAI(options: AIRunOptions): AIRun {
   if (options.provider === "deepseek") return runDeepSeek(options);
+  if (options.provider === "pro") return runPro(options);
   return runCli(options);
 }
 
@@ -699,6 +720,60 @@ function runDeepSeek(options: AIRunOptions): AIRun {
       throw new Error(response.status === 401 ? t("DeepSeek API Key 无效，请到设置里检查。") : detail);
     }
     const choice = obj((obj(response.json).choices as unknown[] | undefined)?.[0]);
+    const text = str(obj(choice.message).content);
+    options.onText(text);
+    return { text, sessionId: "" };
+  })();
+  return { done, stop: () => { stopped = true; } };
+}
+
+/* ------------------------------------------------------------------ */
+/* Content Library Pro (license key, our backend)                      */
+/* ------------------------------------------------------------------ */
+
+function proErrorText(code: string, fallback: string): string {
+  switch (code) {
+    case "missing_key":
+    case "invalid_key": return t("License Key 无效，请到设置里检查。");
+    case "inactive": return t("这个 Pro 订阅已经到期或取消。");
+    case "device_limit": return t("这个 License 已经在最多数量的设备上激活。请先在其他设备的设置里移除它。");
+    case "monthly_limit": return t("这个月的 Pro 请求次数已经用完，下个月会自动恢复。");
+    case "too_long": return t("这段内容太长，无法一次发送。可以改为按章节提问。");
+    case "upstream": return t("AI 服务暂时不可用，请稍后再试。");
+    default: return fallback;
+  }
+}
+
+function runPro(options: AIRunOptions): AIRun {
+  let stopped = false;
+  const done = (async () => {
+    if (!options.proKey.trim()) throw new Error(t("请先在插件设置的“Pro”里填写 License Key。"));
+    options.onActivity(t("正在思考…"));
+    const messages = [
+      { role: "system", content: "You are a helpful assistant inside the user's Obsidian vault. Reply in the user's language and use Markdown." },
+      ...options.history.slice(-20).map((message) => ({ role: message.role, content: message.text })),
+      { role: "user", content: options.prompt },
+    ];
+    const response = await requestUrl({
+      url: `${PRO_API_BASE}/v1/chat/completions`,
+      method: "POST",
+      contentType: "application/json",
+      headers: proHeaders(options.proKey),
+      body: JSON.stringify({ messages }),
+      throw: false,
+    });
+    if (stopped) return { text: `_${t("已停止")}_`, sessionId: "" };
+    let body: unknown = null;
+    try {
+      body = response.json;
+    } catch {
+      body = null;
+    }
+    if (response.status >= 400) {
+      const error = proErrorFrom(response.status, body);
+      throw new Error(proErrorText(error.code, error.message));
+    }
+    const choice = obj((obj(body).choices as unknown[] | undefined)?.[0]);
     const text = str(obj(choice.message).content);
     options.onText(text);
     return { text, sessionId: "" };
